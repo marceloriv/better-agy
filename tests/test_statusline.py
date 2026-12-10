@@ -482,3 +482,232 @@ def test_statusline_background_refresh_spawn_and_cooldown(
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError("agy")))
     assert statusline.main(["--refresh-usage"]) == 1
 
+
+def test_install_statusline_sets_stack_with_default_and_backs_up_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import shlex
+
+    import common
+    import install_statusline
+
+    assert install_statusline.DEFAULT_SETTINGS_PATH == (
+        Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+    )
+    base_py = install_statusline.resolve_base_python()
+    assert isinstance(base_py, str) and len(base_py) > 0
+
+    # OS-safe quoting check for both Windows and POSIX
+    script_path = common.get_plugin_root() / "scripts" / "statusline.py"
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "nt")
+        nt_cmd = install_statusline.build_statusline_command(r"C:\Python 312\python.exe", script_path)
+        assert nt_cmd == f'""C:\\Python 312\\python.exe" "{str(script_path)}""'
+
+        mp.setattr(os, "name", "posix")
+        posix_cmd = install_statusline.build_statusline_command("/usr/bin/python 3", script_path)
+        assert posix_cmd == f"'/usr/bin/python 3' {shlex.quote(script_path.as_posix())}"
+
+    # Case 1: Existing settings.json with unrelated keys + existing statusLine
+    settings_path = tmp_path / "cli" / "settings.json"
+    settings_path.parent.mkdir(parents=True)
+    initial_settings = {
+        "model": "gemini-2.5-pro",
+        "permissions": {"allow": ["read_file"]},
+        "statusLine": {},
+    }
+    settings_path.write_text(json.dumps(initial_settings), encoding="utf-8")
+    backup_dir = tmp_path / "backup"
+
+    updated = install_statusline.install_statusline(
+        settings_path, backup_dir, python_exe=sys.executable
+    )
+    saved = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert saved["model"] == "gemini-2.5-pro"
+    assert saved["permissions"] == {"allow": ["read_file"]}
+    expected_cmd = install_statusline.build_statusline_command(sys.executable, script_path)
+    assert saved["statusLine"] == {
+        "type": "command",
+        "command": expected_cmd,
+        "enabled": True,
+        "stack_with_default": True,
+    }
+    assert updated["statusLine"] == saved["statusLine"]
+
+    backup_file = backup_dir / "settings_backup.json"
+    assert backup_file.is_file()
+    backup_data = json.loads(backup_file.read_text(encoding="utf-8"))
+    assert backup_data == {
+        "schema_version": 1,
+        "had_status_line": True,
+        "previous_status_line": {},
+    }
+
+    # Re-installing must NOT overwrite write-once backup
+    install_statusline.install_statusline(
+        settings_path, backup_dir, python_exe=r"C:\other\python.exe"
+    )
+    assert json.loads(backup_file.read_text(encoding="utf-8")) == backup_data
+
+    # Case 2: Missing settings.json is created with had_status_line=False backup
+    fresh_settings = tmp_path / "fresh" / "settings.json"
+    fresh_backup = tmp_path / "fresh_backup"
+    install_statusline.install_statusline(fresh_settings, fresh_backup)
+    assert fresh_settings.is_file()
+    fresh_saved = json.loads(fresh_settings.read_text(encoding="utf-8"))
+    assert fresh_saved["statusLine"]["stack_with_default"] is True
+    assert fresh_saved["statusLine"]["enabled"] is True
+    assert json.loads((fresh_backup / "settings_backup.json").read_text(encoding="utf-8")) == {
+        "schema_version": 1,
+        "had_status_line": False,
+        "previous_status_line": None,
+    }
+
+
+def test_uninstall_statusline_restores_previous_statusline_preserving_edits(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    import install_statusline
+
+    settings_path = tmp_path / "settings.json"
+    backup_dir = tmp_path / "backup"
+    previous_sl = {"type": "command", "command": "custom-status", "enabled": True}
+    settings_path.write_text(
+        json.dumps({"model": "gemini-2.5-pro", "statusLine": previous_sl}),
+        encoding="utf-8",
+    )
+
+    install_statusline.install_statusline(settings_path, backup_dir, python_exe=sys.executable)
+
+    # User mutates another key post-install
+    current = json.loads(settings_path.read_text(encoding="utf-8"))
+    current["theme"] = "dark"
+    current["model"] = "claude-sonnet-4"
+    settings_path.write_text(json.dumps(current), encoding="utf-8")
+
+    install_statusline.uninstall_statusline(settings_path, backup_dir)
+    restored = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert restored["theme"] == "dark"
+    assert restored["model"] == "claude-sonnet-4"
+    assert restored["statusLine"] == previous_sl
+
+    # When had_status_line was False, uninstall removes statusLine and preserves edits
+    no_sl_settings = tmp_path / "no_sl.json"
+    no_sl_backup = tmp_path / "no_sl_backup"
+    no_sl_settings.write_text(json.dumps({"model": "gemini-2.5-flash"}), encoding="utf-8")
+    install_statusline.install_statusline(no_sl_settings, no_sl_backup, python_exe=sys.executable)
+    cur2 = json.loads(no_sl_settings.read_text(encoding="utf-8"))
+    cur2["added_after"] = 42
+    no_sl_settings.write_text(json.dumps(cur2), encoding="utf-8")
+
+    install_statusline.uninstall_statusline(no_sl_settings, no_sl_backup)
+    restored2 = json.loads(no_sl_settings.read_text(encoding="utf-8"))
+    assert restored2 == {"model": "gemini-2.5-flash", "added_after": 42}
+
+    # Without backup: remove only when command references better-agy/statusline.py
+    orphan_settings = tmp_path / "orphan.json"
+    empty_backup = tmp_path / "empty_backup"
+    orphan_settings.write_text(
+        json.dumps(
+            {
+                "keep": True,
+                "statusLine": {"type": "command", "command": "python ./scripts/statusline.py"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    install_statusline.uninstall_statusline(orphan_settings, empty_backup)
+    assert json.loads(orphan_settings.read_text(encoding="utf-8")) == {"keep": True}
+
+    foreign_settings = tmp_path / "foreign.json"
+    foreign_sl = {"type": "command", "command": "other-plugin-status"}
+    foreign_settings.write_text(json.dumps({"statusLine": foreign_sl}), encoding="utf-8")
+    install_statusline.uninstall_statusline(foreign_settings, empty_backup)
+    assert json.loads(foreign_settings.read_text(encoding="utf-8")) == {"statusLine": foreign_sl}
+
+    # CLI --install, --status, --uninstall dispatch
+    cli_settings = tmp_path / "cli_settings.json"
+    assert install_statusline.main(["--install", "--settings", str(cli_settings)]) == 0
+    assert install_statusline.main(["--status", "--settings", str(cli_settings)]) == 0
+    assert "installed" in capsys.readouterr().out.lower()
+    assert install_statusline.main(["--uninstall", "--settings", str(cli_settings)]) == 0
+    assert "statusLine" not in json.loads(cli_settings.read_text(encoding="utf-8"))
+
+
+def test_set_python_override_writes_plugin_data_without_touching_hooks_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import common
+    import install_statusline
+
+    hooks_path = common.get_plugin_root() / "hooks.json"
+    hooks_before = hooks_path.read_bytes()
+
+    data_dir = tmp_path / "plugin_data"
+    data_dir.mkdir()
+    (data_dir / "config.json").write_text(json.dumps({"narrator_enabled": True}), encoding="utf-8")
+
+    result_path = install_statusline.set_python_override(sys.executable, data_dir)
+    assert hooks_path.read_bytes() == hooks_before
+    assert result_path.is_file()
+
+    py_path_file = data_dir / "python_path"
+    assert py_path_file.is_file()
+    raw_lines = py_path_file.read_text(encoding="utf-8").splitlines()
+    assert len(raw_lines) == 1
+    assert raw_lines[0] == str(Path(sys.executable).resolve())
+
+    cfg = json.loads((data_dir / "config.json").read_text(encoding="utf-8"))
+    assert cfg["schema_version"] == 1
+    assert cfg["python_path"] == raw_lines[0]
+    assert cfg["narrator_enabled"] is True
+
+    # Bare command name resolves via shutil.which
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            install_statusline.shutil,
+            "which",
+            lambda name: sys.executable if name == "python3" else None,
+        )
+        install_statusline.set_python_override("python3", data_dir)
+        assert (data_dir / "python_path").read_text(encoding="utf-8").strip() == str(
+            Path(sys.executable).resolve()
+        )
+
+    # Reject Python < 3.10 (subprocess check returns non-zero)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            install_statusline.subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(args=a[0], returncode=1, stdout="", stderr=""),
+        )
+        with pytest.raises(ValueError):
+            install_statusline.set_python_override(sys.executable, data_dir)
+
+    # Reject empty, multi-token, metacharacters (including quotes and %), non-existent, directory
+    bad_inputs = [
+        "",
+        "   ",
+        "py -3",
+        f"{sys.executable} -u",
+        'python"bad',
+        "python'bad",
+        r"%LOCALAPPDATA%\python.exe",
+        "python;whoami",
+        "python&echo",
+        "python|cat",
+        "python>out",
+        "python$HOME",
+        "python\necho",
+        str(tmp_path),
+        str(tmp_path / "does_not_exist_python.exe"),
+    ]
+    for bad in bad_inputs:
+        with pytest.raises(ValueError):
+            install_statusline.set_python_override(bad, data_dir)
+
+    # CLI --set-python rejects invalid input with non-zero exit code and accepts valid executable
+    assert install_statusline.main(["--set-python", "py -3"]) != 0
+    assert install_statusline.main(["--set-python", sys.executable]) == 0
+    assert hooks_path.read_bytes() == hooks_before
+
