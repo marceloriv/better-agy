@@ -1,0 +1,16 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "better-agy",
+  "displayName": "Better Agy",
+  "version": "0.1.0",
+  "description": "Adaptive statusline, Gitmoji Conventional Commits workflow, turn-end narrator, and isolated git timeline snapshots for Antigravity CLI.",
+  "author": "Marcelo Rivera",
+  "license": "MIT",
+  "keywords": [
+    "statusline",
+    "git",
+    "commits",
+    "narrator",
+    "timeline"
+  ]
+}

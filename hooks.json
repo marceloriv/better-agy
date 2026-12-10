@@ -1,0 +1,40 @@
+{
+  "better-agy": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|run_command|apply_edits|run_checks|call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"./scripts/pyrun.cmd\" ./scripts/timeline_hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file|run_command|apply_edits|run_checks|call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"./scripts/pyrun.cmd\" ./scripts/timeline_hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "\"./scripts/pyrun.cmd\" ./scripts/timeline_hook.py",
+        "timeout": 10
+      },
+      {
+        "type": "command",
+        "command": "\"./scripts/pyrun.cmd\" ./scripts/narrator_hook.py",
+        "timeout": 10
+      }
+    ]
+  }
+}
