@@ -1,0 +1,432 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import timeline_hook
+
+
+def _ls_tree_names(git_dir: Path, tree_sha: str) -> set[str]:
+    proc = subprocess.run(
+        ["git", "--git-dir", str(git_dir), "ls-tree", "-r", "--name-only", "-z", tree_sha],
+        check=True,
+        capture_output=True,
+    )
+    return {
+        chunk.decode("utf-8", errors="replace")
+        for chunk in proc.stdout.split(b"\x00")
+        if chunk
+    }
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def test_timeline_readonly_command_classifier():
+    allowed = [
+        "git status",
+        "git diff HEAD",
+        "git log -n 5",
+        "git show HEAD:README.md",
+        "git branch --show-current",
+        "git branch --list",
+        "git branch -vv",
+        "ls -la",
+        "dir",
+        "cat a.txt",
+        "rg foo src",
+        "findstr foo a.txt",
+        "pwd",
+        "echo ok",
+        "which git",
+        "where python",
+    ]
+    for cmd in allowed:
+        assert timeline_hook.is_readonly_command(cmd) is True, f"Expected readonly: {cmd}"
+
+    rejected = [
+        "",
+        "   ",
+        "echo 'unclosed",
+        "echo hi>a.txt",
+        "echo hi>>a.txt",
+        "cat <a.txt",
+        "git status&&rm x",
+        "git status & calc",
+        "ls | wc -l",
+        "git status; rm -rf /",
+        "echo `id`",
+        "echo $(id)",
+        "echo (hi)",
+        "git status\nrm -rf /",
+        "git status\rrm -rf /",
+        "git -c core.pager=cat status",
+        "git diff --output=x",
+        "git diff --output x",
+        "git diff --ext-diff",
+        "git diff --textconv",
+        "git branch tmp",
+        "git branch -d tmp",
+        "rg --pre=sh foo",
+        "rg --pre sh foo",
+        "python build.py",
+    ]
+    for cmd in rejected:
+        assert timeline_hook.is_readonly_command(cmd) is False, f"Expected mutating/rejected: {cmd}"
+
+
+def test_timeline_pretooluse_captures_baseline_zero_and_allows(
+    tmp_path: Path,
+    isolated_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo = tmp_path / "workspace"
+    repo.mkdir()
+    (repo / "app.py").write_text("print('v1')\n", encoding="utf-8")
+
+    # Read-only PreToolUse calls must skip snapshot #0 and allow.
+    for tool_call in [
+        {"name": "run_command", "args": {"CommandLine": "git status"}},
+        {"name": "run_checks", "args": {"commands": [{"command": "ls"}]}},
+        {
+            "name": "call_mcp_tool",
+            "args": {"ToolName": "run_checks", "Arguments": {"commands": [{"command": "pwd"}]}},
+        },
+    ]:
+        res = timeline_hook.handle_hook_event(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "sess-readonly-001",
+                "workspacePaths": [str(repo)],
+                "toolCall": tool_call,
+            },
+            data_dir=isolated_data_dir,
+        )
+        assert res == {"decision": "allow"}
+        paths = timeline_hook.get_timeline_paths(isolated_data_dir, repo, "sess-readonly-001")
+        assert not paths["jsonl_file"].exists()
+
+    # Mutating PreToolUse (edit_file) captures baseline #0 and returns allow.
+    res = timeline_hook.handle_hook_event(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": "sess-edit-123456",
+            "workspacePaths": [str(repo)],
+            "toolCall": {"name": "edit_file", "args": {"TargetFile": str(repo / "app.py")}},
+        },
+        data_dir=isolated_data_dir,
+    )
+    assert res == {"decision": "allow"}
+    assert not (repo / ".git").exists()
+
+    paths = timeline_hook.get_timeline_paths(isolated_data_dir, repo, "sess-edit-123456")
+    assert paths["git_dir"].is_dir()
+    assert not (paths["git_dir"] / "objects" / "info" / "alternates").exists()
+    entries = _read_jsonl(paths["jsonl_file"])
+    assert len(entries) == 1
+    assert entries[0]["schema_version"] == 1
+    assert entries[0]["seq"] == 0
+    assert entries[0]["parent_id"] is None
+    assert entries[0]["id"] == "sess-edi-0000"
+    assert "app.py" in _ls_tree_names(paths["git_dir"], entries[0]["tree_sha"])
+
+    # call_mcp_tool apply_edits is treated as mutating.
+    res_mcp = timeline_hook.handle_hook_event(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": "sess-mcp-123456",
+            "workspacePaths": [str(repo)],
+            "toolCall": {"name": "call_mcp_tool", "args": {"ToolName": "apply_edits"}},
+        },
+        data_dir=isolated_data_dir,
+    )
+    assert res_mcp == {"decision": "allow"}
+    mcp_paths = timeline_hook.get_timeline_paths(isolated_data_dir, repo, "sess-mcp-123456")
+    assert len(_read_jsonl(mcp_paths["jsonl_file"])) == 1
+
+    # Fail-open on internal exception.
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(timeline_hook, "capture_snapshot", _boom)
+    assert (
+        timeline_hook.handle_hook_event(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "sess-fail-open",
+                "workspacePaths": [str(repo)],
+                "toolCall": {"name": "write_file", "args": {}},
+            },
+            data_dir=isolated_data_dir,
+        )
+        == {"decision": "allow"}
+    )
+    assert (
+        timeline_hook.handle_hook_event(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": "sess-fail-open",
+                "workspacePaths": [str(repo)],
+                "toolCall": {"name": "write_file", "args": {}},
+            },
+            data_dir=isolated_data_dir,
+        )
+        == {}
+    )
+
+
+def test_timeline_captures_file_deletions_and_ignores_external_symlinks(
+    tmp_path: Path,
+    isolated_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo = tmp_path / "nongit_proj"
+    repo.mkdir()
+    (repo / ".gitignore").write_text("ignored.txt\nbuild/\n", encoding="utf-8")
+    (repo / "a.txt").write_text("alpha\n", encoding="utf-8")
+    (repo / "b.txt").write_text("beta\n", encoding="utf-8")
+    (repo / "ignored.txt").write_text("skip\n", encoding="utf-8")
+    (repo / "build").mkdir()
+    (repo / "build" / "out.bin").write_bytes(b"\x00\x01")
+    (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (repo / ".env.local").write_text("SECRET=2\n", encoding="utf-8")
+    (repo / "cert.pem").write_text("pem\n", encoding="utf-8")
+    (repo / "secret.key").write_text("key\n", encoding="utf-8")
+    (repo / "big.bin").write_bytes(b"x" * (5 * 1024 * 1024 + 64))
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside\n", encoding="utf-8")
+    symlink_created = False
+    try:
+        os.symlink(outside, repo / "ext_link.txt")
+        symlink_created = True
+    except OSError:
+        pass
+
+    snap0 = timeline_hook.capture_snapshot(
+        repo,
+        isolated_data_dir,
+        session_id="sess-del-01",
+        event="PreToolUse",
+        tool_name="edit_file",
+    )
+    assert snap0 is not None
+    paths = timeline_hook.get_timeline_paths(isolated_data_dir, repo, "sess-del-01")
+    tree0 = _ls_tree_names(paths["git_dir"], snap0["tree_sha"])
+    assert {".gitignore", "a.txt", "b.txt"}.issubset(tree0)
+    for excluded in (
+        "ignored.txt",
+        "build/out.bin",
+        ".env",
+        ".env.local",
+        "cert.pem",
+        "secret.key",
+        "big.bin",
+        "ext_link.txt",
+    ):
+        assert excluded not in tree0
+
+    # Delete b.txt and edit a.txt -> snapshot #1 must drop b.txt from tree.
+    (repo / "b.txt").unlink()
+    (repo / "a.txt").write_text("alpha v2\n", encoding="utf-8")
+    snap1 = timeline_hook.capture_snapshot(
+        repo,
+        isolated_data_dir,
+        session_id="sess-del-01",
+        event="PostToolUse",
+        tool_name="edit_file",
+    )
+    assert snap1 is not None
+    assert snap1["seq"] == 1
+    assert snap1["parent_id"] == snap0["id"]
+    assert "b.txt" in snap1["changed_files"]
+    assert "a.txt" in snap1["changed_files"]
+    tree1 = _ls_tree_names(paths["git_dir"], snap1["tree_sha"])
+    assert "a.txt" in tree1
+    assert "b.txt" not in tree1
+
+    # Always verify external symlink / traversal rejection in filter_snapshot_paths even if OS blocks os.symlink.
+    if not symlink_created:
+        (repo / "sim_link.txt").write_text("placeholder\n", encoding="utf-8")
+        orig_is_symlink = Path.is_symlink
+        orig_resolve = Path.resolve
+
+        def fake_is_symlink(self: Path) -> bool:
+            if self.name == "sim_link.txt":
+                return True
+            return orig_is_symlink(self)
+
+        def fake_resolve(self: Path, strict: bool = False) -> Path:
+            if self.name == "sim_escape.txt":
+                return outside.resolve()
+            return orig_resolve(self, strict=strict)
+
+        (repo / "sim_escape.txt").write_text("escape\n", encoding="utf-8")
+        monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
+        filtered = timeline_hook.filter_snapshot_paths(
+            ["a.txt", "sim_link.txt", "sim_escape.txt", "../outside.txt", ".git/config"],
+            repo,
+        )
+        assert filtered == ["a.txt"]
+    else:
+        filtered = timeline_hook.filter_snapshot_paths(
+            ["a.txt", "ext_link.txt", "../outside.txt", ".git/config"],
+            repo,
+        )
+        assert filtered == ["a.txt"]
+
+
+def test_timeline_retention_pins_snapshot_zero_at_50_max(
+    tmp_path: Path,
+    isolated_data_dir: Path,
+):
+    repo = tmp_path / "proj"
+    repo.mkdir()
+    target = repo / "counter.txt"
+
+    session_id = "sess-ret-999"
+    for i in range(53):
+        target.write_text(f"state-{i}\n", encoding="utf-8")
+        snap = timeline_hook.capture_snapshot(
+            repo,
+            isolated_data_dir,
+            session_id=session_id,
+            event="PreToolUse" if i == 0 else "PostToolUse",
+            tool_name="edit_file",
+        )
+        assert snap is not None
+        assert snap["seq"] == i
+
+    paths = timeline_hook.get_timeline_paths(isolated_data_dir, repo, session_id)
+    entries = _read_jsonl(paths["jsonl_file"])
+    assert len(entries) == 50
+    seqs = [e["seq"] for e in entries]
+    assert seqs[0] == 0
+    assert seqs[1:] == list(range(4, 53))
+    assert entries[0]["parent_id"] is None
+    for prev, curr in zip(entries[1:], entries[2:]):
+        assert curr["parent_id"] == prev["id"]
+    assert entries[1]["parent_id"] == "sess-ret-0003"
+
+    # Pure planner marks 15-day-old session as expired.
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=15)).isoformat()
+    kept, expired = timeline_hook.compute_retention_plan(
+        [{"seq": 0, "id": "s-0000", "timestamp": old_ts}],
+        now_ts=datetime.now(timezone.utc).timestamp(),
+        days=14,
+        keep=50,
+    )
+    assert expired is True
+    assert kept == []
+
+
+def test_timeline_rejects_home_and_root_workspaces(
+    tmp_path: Path,
+    isolated_data_dir: Path,
+):
+    assert timeline_hook.resolve_repo_root(None) is None
+    assert timeline_hook.resolve_repo_root([]) is None
+    assert timeline_hook.resolve_repo_root([str(Path.home())]) is None
+    assert timeline_hook.resolve_repo_root([str(Path(tmp_path.anchor))]) is None
+
+    res = timeline_hook.handle_hook_event(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": "sess-home",
+            "workspacePaths": [str(Path.home())],
+            "toolCall": {"name": "write_file", "args": {}},
+        },
+        data_dir=isolated_data_dir,
+    )
+    assert res == {}
+    assert not (isolated_data_dir / "timeline").exists()
+
+    # Subdir inside a real git repo resolves to git toplevel.
+    git_repo = tmp_path / "real_git_repo"
+    git_repo.mkdir()
+    subprocess.run(["git", "init", str(git_repo)], check=True, capture_output=True)
+    sub = git_repo / "nested" / "dir"
+    sub.mkdir(parents=True)
+    assert timeline_hook.resolve_repo_root([str(sub)]) == git_repo.resolve()
+
+
+def test_timeline_locked_force_backup_ref_and_stop_dedup(
+    tmp_path: Path,
+    isolated_data_dir: Path,
+):
+    from common import acquire_lock, release_lock
+
+    repo = tmp_path / "repo_locked"
+    repo.mkdir()
+    (repo / "f.txt").write_text("v1\n", encoding="utf-8")
+
+    snap0 = timeline_hook.capture_snapshot(
+        repo,
+        isolated_data_dir,
+        session_id="sess-lock-01",
+        event="PreToolUse",
+        tool_name="edit_file",
+    )
+    assert snap0 is not None
+
+    # Stop with unchanged working tree deduplicates.
+    assert (
+        timeline_hook.handle_hook_event(
+            {
+                "hookEventName": "Stop",
+                "conversationId": "sess-lock-01",
+                "workspacePaths": [str(repo)],
+            },
+            data_dir=isolated_data_dir,
+        )
+        == {}
+    )
+    paths = timeline_hook.get_timeline_paths(isolated_data_dir, repo, "sess-lock-01")
+    assert len(_read_jsonl(paths["jsonl_file"])) == 1
+
+    # Holding lock_file and calling capture_snapshot(force=True, pin_backup_ref=True, locked=True)
+    # must succeed without O_EXCL self-deadlock and pin refs/better-agy/backups/<id>.
+    assert acquire_lock(paths["lock_file"]) is True
+    try:
+        backup = timeline_hook.capture_snapshot(
+            repo,
+            isolated_data_dir,
+            session_id="sess-lock-01",
+            event="pre-restore-backup",
+            force=True,
+            pin_backup_ref=True,
+            locked=True,
+        )
+    finally:
+        release_lock(paths["lock_file"])
+
+    assert backup is not None
+    assert backup["seq"] == 1
+    assert backup["parent_id"] == snap0["id"]
+    ref_check = subprocess.run(
+        [
+            "git",
+            "--git-dir",
+            str(paths["git_dir"]),
+            "show-ref",
+            "--verify",
+            f"refs/better-agy/backups/{backup['id']}",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert ref_check.returncode == 0
+    assert ref_check.stdout.strip().startswith(backup["commit_sha"])
+
