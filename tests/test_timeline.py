@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+import timeline_cli
 import timeline_hook
 
 
@@ -429,4 +430,329 @@ def test_timeline_locked_force_backup_ref_and_stop_dedup(
     )
     assert ref_check.returncode == 0
     assert ref_check.stdout.strip().startswith(backup["commit_sha"])
+
+
+def test_timeline_cli_list_show_diff(
+    tmp_path: Path,
+    isolated_data_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+):
+    repo = tmp_path / "cli_proj"
+    repo.mkdir()
+    (repo / "a.txt").write_text("line1\n", encoding="utf-8")
+
+    snap0 = timeline_hook.capture_snapshot(
+        repo,
+        isolated_data_dir,
+        session_id="sess-cli-001",
+        event="PreToolUse",
+        tool_name="edit_file",
+        summary="initial",
+    )
+    assert snap0 is not None
+
+    (repo / "a.txt").write_text("line1\nline2\n", encoding="utf-8")
+    (repo / "b.txt").write_text("beta\n", encoding="utf-8")
+    snap1 = timeline_hook.capture_snapshot(
+        repo,
+        isolated_data_dir,
+        session_id="sess-cli-001",
+        event="PostToolUse",
+        tool_name="write_file",
+        summary="add b.txt",
+    )
+    assert snap1 is not None
+
+    listed = timeline_cli.list_snapshots(repo, isolated_data_dir)
+    assert len(listed) == 2
+    assert {item["id"] for item in listed} == {snap0["id"], snap1["id"]}
+    assert len(timeline_cli.list_snapshots(repo, isolated_data_dir, limit=1)) == 1
+
+    shown = timeline_cli.show_snapshot(repo, isolated_data_dir, snap0["id"])
+    assert shown["id"] == snap0["id"]
+    assert shown["tree_sha"] == snap0["tree_sha"]
+
+    # Mutate working tree after snap1 and verify diff against working-tree and against snap1.
+    (repo / "a.txt").write_text("line1\nline2\nline3\n", encoding="utf-8")
+    diff_wt = timeline_cli.diff_snapshot(
+        repo, isolated_data_dir, snap0["id"], target="working-tree"
+    )
+    assert "+line3" in diff_wt
+    assert "b.txt" in diff_wt
+
+    diff_snap = timeline_cli.diff_snapshot(
+        repo, isolated_data_dir, snap0["id"], target=snap1["id"]
+    )
+    assert "+line2" in diff_snap
+    assert "+line3" not in diff_snap
+
+    # Verify CLI main() subcommands.
+    assert timeline_cli.main(["--repo", str(repo), "list"]) == 0
+    out_list = capsys.readouterr().out
+    assert snap0["id"] in out_list and snap1["id"] in out_list
+
+    assert timeline_cli.main(["--repo", str(repo), "show", snap0["id"]]) == 0
+    out_show = json.loads(capsys.readouterr().out)
+    assert out_show["id"] == snap0["id"]
+
+    assert timeline_cli.main(["--repo", str(repo), "diff", snap0["id"]]) == 0
+    assert "+line3" in capsys.readouterr().out
+
+
+def test_timeline_restore_dry_run_makes_no_changes(
+    tmp_path: Path,
+    isolated_data_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+):
+    repo = tmp_path / "dry_proj"
+    repo.mkdir()
+    (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+
+    snap0 = timeline_hook.capture_snapshot(
+        repo,
+        isolated_data_dir,
+        session_id="sess-dry-001",
+        event="PreToolUse",
+        tool_name="edit_file",
+    )
+    assert snap0 is not None
+
+    (repo / "a.txt").write_text("v2\n", encoding="utf-8")
+    (repo / "post.txt").write_text("created later\n", encoding="utf-8")
+    (repo / ".env").write_text("SECRET=keep\n", encoding="utf-8")
+
+    paths = timeline_hook.get_timeline_paths(isolated_data_dir, repo, "sess-dry-001")
+    head_before = paths["head_file"].read_text(encoding="utf-8")
+    entries_before = _read_jsonl(paths["jsonl_file"])
+    refs_before = subprocess.run(
+        ["git", "--git-dir", str(paths["git_dir"]), "show-ref"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+    res = timeline_cli.restore_snapshot(
+        repo, isolated_data_dir, snap0["id"], apply=False
+    )
+    assert res == {
+        "applied": False,
+        "target_id": snap0["id"],
+        "backup_id": None,
+        "deleted": ["post.txt"],
+        "restored_tree": snap0["tree_sha"],
+    }
+
+    assert (repo / "a.txt").read_text(encoding="utf-8") == "v2\n"
+    assert (repo / "post.txt").read_text(encoding="utf-8") == "created later\n"
+    assert (repo / ".env").read_text(encoding="utf-8") == "SECRET=keep\n"
+    assert paths["head_file"].read_text(encoding="utf-8") == head_before
+    assert _read_jsonl(paths["jsonl_file"]) == entries_before
+    refs_after = subprocess.run(
+        ["git", "--git-dir", str(paths["git_dir"]), "show-ref"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert refs_after == refs_before
+
+    # CLI restore defaults to --dry-run.
+    assert (
+        timeline_cli.main(["--repo", str(repo), "restore", snap0["id"], "--dry-run"])
+        == 0
+    )
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["applied"] is False
+    assert cli_out["deleted"] == ["post.txt"]
+
+
+def test_timeline_restore_deletes_post_snapshot_tracked_only(
+    tmp_path: Path,
+    isolated_data_dir: Path,
+):
+    repo = tmp_path / "restore_proj"
+    repo.mkdir()
+    (repo / ".gitignore").write_text("ignored.log\n", encoding="utf-8")
+    (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+
+    snap0 = timeline_hook.capture_snapshot(
+        repo,
+        isolated_data_dir,
+        session_id="sess-res-001",
+        event="PreToolUse",
+        tool_name="edit_file",
+    )
+    assert snap0 is not None
+
+    sub = repo / "sub"
+    sub.mkdir()
+    (sub / "new_post.txt").write_text("post\n", encoding="utf-8")
+    (repo / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
+    (repo / "ignored.log").write_text("keep log\n", encoding="utf-8")
+    (repo / "a.txt").write_text("v2\n", encoding="utf-8")
+
+    snap1 = timeline_hook.capture_snapshot(
+        repo,
+        isolated_data_dir,
+        session_id="sess-res-001",
+        event="PostToolUse",
+        tool_name="write_file",
+    )
+    assert snap1 is not None
+
+    res = timeline_cli.restore_snapshot(
+        repo, isolated_data_dir, snap0["id"], apply=True
+    )
+    assert res["applied"] is True
+    assert res["target_id"] == snap0["id"]
+    assert res["backup_id"] is not None
+    assert res["restored_tree"] == snap0["tree_sha"]
+    assert res["deleted"] == ["sub/new_post.txt"]
+
+    assert (repo / "a.txt").read_text(encoding="utf-8") == "v1\n"
+    assert not (sub / "new_post.txt").exists()
+    assert not sub.exists()
+    assert (repo / ".env").read_text(encoding="utf-8") == "API_KEY=secret\n"
+    assert (repo / "ignored.log").read_text(encoding="utf-8") == "keep log\n"
+
+    paths = timeline_hook.get_timeline_paths(isolated_data_dir, repo, "sess-res-001")
+    ref_check = subprocess.run(
+        [
+            "git",
+            "--git-dir",
+            str(paths["git_dir"]),
+            "show-ref",
+            "--verify",
+            f"refs/better-agy/backups/{res['backup_id']}",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert ref_check.returncode == 0
+
+
+def test_timeline_restore_branches_parent_id_history(
+    tmp_path: Path,
+    isolated_data_dir: Path,
+):
+    repo = tmp_path / "branch_proj"
+    repo.mkdir()
+    target = repo / "doc.txt"
+
+    target.write_text("state-0\n", encoding="utf-8")
+    s0 = timeline_hook.capture_snapshot(
+        repo, isolated_data_dir, session_id="sess-br-01", event="PreToolUse"
+    )
+    target.write_text("state-1\n", encoding="utf-8")
+    s1 = timeline_hook.capture_snapshot(
+        repo, isolated_data_dir, session_id="sess-br-01", event="PostToolUse"
+    )
+    target.write_text("state-2\n", encoding="utf-8")
+    s2 = timeline_hook.capture_snapshot(
+        repo, isolated_data_dir, session_id="sess-br-01", event="PostToolUse"
+    )
+    assert s0 and s1 and s2
+
+    res = timeline_cli.restore_snapshot(repo, isolated_data_dir, s0["id"], apply=True)
+    assert res["applied"] is True
+    backup_id = res["backup_id"]
+    assert backup_id is not None
+
+    paths = timeline_hook.get_timeline_paths(isolated_data_dir, repo, "sess-br-01")
+    assert paths["head_file"].read_text(encoding="utf-8").strip() == s0["id"]
+
+    entries_after_restore = _read_jsonl(paths["jsonl_file"])
+    backup_entry = next(e for e in entries_after_restore if e["id"] == backup_id)
+    assert backup_entry["event"] == "pre-restore-backup"
+    assert backup_entry["parent_id"] == s2["id"]
+    assert backup_entry["tree_sha"] == s2["tree_sha"]
+
+    # Next edit branches from s0.
+    target.write_text("state-3-branched\n", encoding="utf-8")
+    s3 = timeline_hook.capture_snapshot(
+        repo, isolated_data_dir, session_id="sess-br-01", event="PostToolUse"
+    )
+    assert s3 is not None
+    assert s3["parent_id"] == s0["id"]
+
+    all_ids = {e["id"] for e in _read_jsonl(paths["jsonl_file"])}
+    assert {s0["id"], s1["id"], s2["id"], backup_id, s3["id"]}.issubset(all_ids)
+
+
+def test_timeline_prune_removes_expired_sessions(
+    tmp_path: Path,
+    isolated_data_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+):
+    repo = tmp_path / "prune_proj"
+    repo.mkdir()
+    (repo / "main.py").write_text("print(1)\n", encoding="utf-8")
+
+    # Active session (today)
+    active = timeline_hook.capture_snapshot(
+        repo,
+        isolated_data_dir,
+        session_id="sess-active",
+        event="PreToolUse",
+        pin_backup_ref=True,
+    )
+    assert active is not None
+
+    # Expired session (15 days old)
+    expired_snap = timeline_hook.capture_snapshot(
+        repo,
+        isolated_data_dir,
+        session_id="sess-expired",
+        event="PreToolUse",
+    )
+    assert expired_snap is not None
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=15)).isoformat()
+    exp_paths = timeline_hook.get_timeline_paths(
+        isolated_data_dir, repo, "sess-expired"
+    )
+    exp_entries = _read_jsonl(exp_paths["jsonl_file"])
+    for entry in exp_entries:
+        entry["timestamp"] = old_ts
+    exp_paths["jsonl_file"].write_text(
+        "".join(json.dumps(e) + "\n" for e in exp_entries), encoding="utf-8"
+    )
+
+    result = timeline_cli.prune_all(repo, isolated_data_dir, days=14, keep=50)
+    assert result["expired_sessions"] == 1
+    assert result["kept_sessions"] == 1
+    assert not exp_paths["jsonl_file"].exists()
+
+    exp_ref = subprocess.run(
+        [
+            "git",
+            "--git-dir",
+            str(exp_paths["git_dir"]),
+            "show-ref",
+            "--verify",
+            "refs/better-agy/sessions/sess-expired",
+        ],
+        capture_output=True,
+    )
+    assert exp_ref.returncode != 0
+
+    active_paths = timeline_hook.get_timeline_paths(
+        isolated_data_dir, repo, "sess-active"
+    )
+    assert active_paths["jsonl_file"].is_file()
+    backup_ref = subprocess.run(
+        [
+            "git",
+            "--git-dir",
+            str(active_paths["git_dir"]),
+            "show-ref",
+            "--verify",
+            f"refs/better-agy/backups/{active['id']}",
+        ],
+        capture_output=True,
+    )
+    assert backup_ref.returncode == 0
+
+    assert timeline_cli.main(["--repo", str(repo), "prune", "--days", "14", "--keep", "50"]) == 0
+    cli_prune = json.loads(capsys.readouterr().out)
+    assert cli_prune["kept_sessions"] == 1
+
 
