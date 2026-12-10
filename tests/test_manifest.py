@@ -49,15 +49,29 @@ WATERMARK_PATTERNS = [
     re.compile(r"claude\.ai/code", re.IGNORECASE),
 ]
 
+EMOJI_PATTERN = re.compile(
+    r"[\u23E9-\u23FA\u2600-\u27BF\U0001F300-\U0001FAFF]"
+)
+
+EMOJI_EXEMPT_FILES = {
+    REPO_ROOT / "docs" / "AGENTS.md",
+    REPO_ROOT / "skills" / "commit" / "SKILL.md",
+}
+
 
 def _iter_repo_deliverable_files():
     candidate_paths = [
         REPO_ROOT / ".gitattributes",
         REPO_ROOT / "plugin.json",
         REPO_ROOT / "hooks.json",
+        REPO_ROOT / "README.md",
         REPO_ROOT / "docs" / "AGENTS.md",
     ]
-    for folder in (REPO_ROOT / "scripts", REPO_ROOT / "tests"):
+    for folder in (
+        REPO_ROOT / "scripts",
+        REPO_ROOT / "tests",
+        REPO_ROOT / "skills",
+    ):
         if folder.is_dir():
             for path in folder.rglob("*"):
                 if path.is_file() and "__pycache__" not in path.parts:
@@ -334,3 +348,106 @@ def test_common_bounded_log_rotation_and_stdin_fail_open(tmp_path: Path, monkeyp
 
     monkeypatch.setattr(sys, "stdin", io.StringIO('{"event": "Stop"}'))
     assert common.read_stdin_json() == {"event": "Stop"}
+
+
+def _parse_skill_frontmatter(raw_text: str) -> tuple[dict[str, str], str]:
+    match = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n(.*)$", raw_text, re.DOTALL)
+    assert match is not None, "SKILL.md must begin with YAML frontmatter"
+    frontmatter_raw, body = match.group(1), match.group(2)
+    parsed: dict[str, str] = {}
+    for line in frontmatter_raw.splitlines():
+        if not line.strip():
+            continue
+        assert ":" in line, f"Invalid YAML frontmatter line: {line}"
+        key, val = line.split(":", 1)
+        cleaned = val.strip()
+        if (
+            len(cleaned) >= 2
+            and cleaned[0] == cleaned[-1]
+            and cleaned[0] in {'"', "'"}
+        ):
+            cleaned = cleaned[1:-1]
+        parsed[key.strip()] = cleaned
+    return parsed, body
+
+
+def test_skills_frontmatter_and_cross_platform_rules():
+    expected_skills = ("commit", "narrator", "timeline")
+    for skill_name in expected_skills:
+        skill_path = REPO_ROOT / "skills" / skill_name / "SKILL.md"
+        raw = skill_path.read_text(encoding="utf-8")
+        fm, body = _parse_skill_frontmatter(raw)
+
+        assert fm.get("name") == skill_name
+        desc = fm.get("description", "")
+        assert 1 <= len(desc) <= 1024
+        assert desc.startswith("Use when")
+        assert "\\" not in raw
+        assert "${PLUGIN_ROOT}" not in raw
+        assert body.strip()
+
+        if skill_name in {"narrator", "timeline"}:
+            assert not EMOJI_PATTERN.search(raw), f"Unexpected emoji in {skill_path}"
+
+    commit_body = (REPO_ROOT / "skills" / "commit" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert "docs/AGENTS.md" in commit_body
+    assert "commitlint" in commit_body
+    assert "git log" in commit_body
+    assert "statusline, commit, narrator, timeline" not in commit_body
+    for forbidden in ("--no-verify", "--amend", "git push", "Co-Authored-By"):
+        assert forbidden in commit_body
+    assert "git diff --staged" in commit_body
+    assert "git add" in commit_body
+    assert "git commit" in commit_body
+    assert "BREAKING CHANGE:" in commit_body
+
+    narrator_body = (REPO_ROOT / "skills" / "narrator" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert "python ../../scripts/narrator_toggle.py" in narrator_body
+    assert "python3" in narrator_body
+    assert "../../scripts/install_statusline.py" in narrator_body
+    assert "--set-python" in narrator_body
+    assert "narrator.log" in narrator_body
+    assert "narrator_state.json" in narrator_body
+    assert "narrator_runtime.json" in narrator_body
+    assert "pyrun.cmd" not in narrator_body
+
+    timeline_body = (REPO_ROOT / "skills" / "timeline" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert "python ../../scripts/timeline_cli.py" in timeline_body
+    assert "python3" in timeline_body
+    for subcmd in ("list", "show", "diff", "restore", "--dry-run", "--apply", "prune"):
+        assert subcmd in timeline_body
+
+    readme_path = REPO_ROOT / "README.md"
+    readme_text = readme_path.read_text(encoding="utf-8")
+    assert "\\" not in readme_text
+    assert "${PLUGIN_ROOT}" not in readme_text
+    assert not EMOJI_PATTERN.search(readme_text)
+    for required in (
+        "agy plugin install .",
+        "scripts/install_statusline.py --install",
+        "--set-python",
+        "--uninstall",
+        "/commit",
+        "/narrator",
+        "/timeline",
+        "agy plugin disable better-agy",
+        "docs/AGENTS.md",
+    ):
+        assert required in readme_text
+
+    for deliverable in _iter_repo_deliverable_files():
+        content = deliverable.read_text(encoding="utf-8", errors="ignore")
+        for pattern in WATERMARK_PATTERNS:
+            assert not pattern.search(content), (
+                f"AI watermark matched {pattern.pattern} in {deliverable}"
+            )
+        if deliverable not in EMOJI_EXEMPT_FILES:
+            assert not EMOJI_PATTERN.search(content), (
+                f"Decorative emoji found in {deliverable}"
+            )
