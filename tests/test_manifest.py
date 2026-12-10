@@ -1,8 +1,10 @@
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -222,3 +224,113 @@ def test_agy_plugin_validate_strict():
         if f.get("severity") in {"error", "warning"}
     ]
     assert bad == []
+
+
+def test_common_get_data_dir_eliminates_split_brain(monkeypatch, tmp_path: Path):
+    import common
+
+    monkeypatch.delenv("BETTER_AGY_DATA_DIR", raising=False)
+    monkeypatch.delenv("PLUGIN_DATA", raising=False)
+    cache_root = tmp_path / "os_cache"
+    monkeypatch.setenv("LOCALAPPDATA", str(cache_root))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_root))
+
+    assert common.get_plugin_root() == REPO_ROOT
+    h1 = common.repo_hash(REPO_ROOT)
+    h2 = common.repo_hash(REPO_ROOT / "scripts" / "..")
+    assert len(h1) == 16 and h1 == h2
+
+    os_cache_dir = common.get_os_cache_dir()
+    os_cache_dir.mkdir(parents=True, exist_ok=True)
+    (os_cache_dir / "narrator_state.json").write_text(
+        json.dumps({"last_ts": 100}), encoding="utf-8"
+    )
+    (os_cache_dir / "settings_backup.json").write_text(
+        json.dumps({"backup": True}), encoding="utf-8"
+    )
+
+    assert common.get_data_dir() == os_cache_dir
+
+    plugin_data = tmp_path / "plugin_data"
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
+
+    resolved = common.get_data_dir()
+    assert resolved == plugin_data
+    assert plugin_data.is_dir()
+    assert json.loads(
+        (plugin_data / "narrator_state.json").read_text(encoding="utf-8")
+    ) == {"last_ts": 100}
+    assert json.loads(
+        (plugin_data / "settings_backup.json").read_text(encoding="utf-8")
+    ) == {"backup": True}
+    assert (os_cache_dir / "plugin_data_dir").read_text(
+        encoding="utf-8"
+    ).strip() == str(plugin_data)
+
+    (plugin_data / "narrator_state.json").write_text(
+        json.dumps({"last_ts": 999}), encoding="utf-8"
+    )
+    assert common.get_data_dir() == plugin_data
+    assert json.loads(
+        (plugin_data / "narrator_state.json").read_text(encoding="utf-8")
+    ) == {"last_ts": 999}
+
+    monkeypatch.delenv("PLUGIN_DATA", raising=False)
+    assert common.get_data_dir() == plugin_data
+
+
+def test_common_atomic_write_and_lock_stale_recovery(tmp_path: Path):
+    import common
+
+    json_path = tmp_path / "nested" / "state.json"
+    common.atomic_write_json(json_path, {"ok": True, "text": "hola ñ"})
+    assert common.read_json_safe(json_path) == {"ok": True, "text": "hola ñ"}
+    assert common.read_json_safe(tmp_path / "missing.json", {"d": 1}) == {"d": 1}
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not valid", encoding="utf-8")
+    assert common.read_json_safe(bad_json, {"fallback": True}) == {"fallback": True}
+
+    lock_path = tmp_path / "locks" / "timeline.lock"
+    assert common.acquire_lock(lock_path, stale_seconds=10.0, timeout_seconds=0.05)
+    assert not common.acquire_lock(lock_path, stale_seconds=10.0, timeout_seconds=0.05)
+
+    common.release_lock(lock_path)
+    assert not lock_path.exists()
+
+    assert common.acquire_lock(lock_path, stale_seconds=10.0, timeout_seconds=0.05)
+    old_ts = time.time() - 60.0
+    os.utime(lock_path, (old_ts, old_ts))
+    assert common.acquire_lock(lock_path, stale_seconds=1.0, timeout_seconds=0.05)
+    common.release_lock(lock_path)
+
+
+def test_common_bounded_log_rotation_and_stdin_fail_open(tmp_path: Path, monkeypatch):
+    import common
+
+    common.configure_utf8_stdio()
+
+    log_path = tmp_path / "logs" / "events.log"
+    for i in range(12):
+        common.append_bounded_log(
+            log_path, f"evento-{i}-áéíóú-0123456789", max_bytes=200
+        )
+
+    assert log_path.stat().st_size <= 200
+    content = log_path.read_text(encoding="utf-8")
+    lines = content.splitlines()
+    assert "evento-11-áéíóú-0123456789" in lines
+    assert all(not line.startswith("evento-0-") for line in lines)
+
+    huge_log = tmp_path / "logs" / "huge.log"
+    common.append_bounded_log(huge_log, "ñ" * 150, max_bytes=100)
+    assert huge_log.stat().st_size <= 100
+    decoded = huge_log.read_text(encoding="utf-8")
+    assert decoded.endswith("\n")
+
+    for raw_input in ("", "   \n", "{malformed", "[]", '"string"', "123"):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(raw_input))
+        assert common.read_stdin_json() == {}
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"event": "Stop"}'))
+    assert common.read_stdin_json() == {"event": "Stop"}
