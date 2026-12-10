@@ -1,0 +1,484 @@
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+
+def _strip_ansi(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+def test_statusline_null_fields_and_worktree_head(tmp_path: Path):
+    import statusline
+
+    repo_root = tmp_path / "repo"
+    nested = repo_root / "src" / "pkg"
+    nested.mkdir(parents=True)
+    git_dir = repo_root / ".git"
+    git_dir.mkdir()
+    (git_dir / "HEAD").write_text("ref: refs/heads/feature/ui-fix\n", encoding="utf-8")
+
+    assert statusline.resolve_git_branch(nested) == "feature/ui-fix"
+
+    # Detached HEAD returns 7-char SHA
+    (git_dir / "HEAD").write_text("abcdef1234567890abcdef1234567890abcdef12\n", encoding="utf-8")
+    assert statusline.resolve_git_branch(nested) == "abcdef1"
+
+    # Worktree .git file with relative gitdir:
+    wt_root = tmp_path / "worktree"
+    wt_nested = wt_root / "sub"
+    wt_nested.mkdir(parents=True)
+    actual_wt_git = tmp_path / "bare" / "worktrees" / "wt1"
+    actual_wt_git.mkdir(parents=True)
+    (actual_wt_git / "HEAD").write_text("ref: refs/heads/develop\n", encoding="utf-8")
+    (wt_root / ".git").write_text("gitdir: ../bare/worktrees/wt1\n", encoding="utf-8")
+    assert statusline.resolve_git_branch(wt_nested) == "develop"
+
+    # Outside git repo returns None
+    outside = tmp_path / "plain_dir"
+    outside.mkdir()
+    assert statusline.resolve_git_branch(outside) is None
+    assert statusline.resolve_git_branch(None) is None
+
+    # Defensive rendering with null/zero fields
+    payload = {
+        "model": None,
+        "context_window": {
+            "total_input_tokens": 0,
+            "total_output_tokens": 0,
+            "context_window_size": 0,
+            "current_usage": None,
+        },
+        "vcs": {"type": "git"},
+        "workspace": {"current_dir": str(wt_nested)},
+    }
+    rendered = statusline.render_statusline(
+        payload, cached_usage=None, now=1000.0, ascii_only=True, terminal_width=120
+    )
+    assert "agy develop" in rendered
+    assert "0%" in rendered
+    assert "(0/0)" in rendered
+    assert "5h -- * 7d --" in rendered
+
+
+def test_statusline_conversation_title_utf8_and_fail_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    import statusline
+
+    repo = tmp_path / "proj"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    payload = {
+        "model": {"id": "gemini-2.5-pro", "display_name": "Gemini 2.5 Pro (High)"},
+        "conversation_title": "Corrección crítica en caché",
+        "context_window": {
+            "context_window_size": 100000,
+            "current_usage": {
+                "input_tokens": 20000,
+                "cache_creation_input_tokens": 5000,
+                "cache_read_input_tokens": 10000,
+                "output_tokens": 5000,
+            },
+        },
+        "quota": {
+            "gemini-5h": {"remaining_fraction": 0.9},
+            "gemini-weekly": {"remaining_fraction": 0.75},
+        },
+        "workspace": {"current_dir": str(repo)},
+        "terminal_width": 120,
+    }
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload, ensure_ascii=False)))
+
+    rc = statusline.main([])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "Gemini 2.5 Pro main" in out
+    assert "Corrección" not in out
+    assert "40%" in out
+
+    # Malformed JSON fails open with "" and exit 0
+    monkeypatch.setattr(sys, "stdin", io.StringIO("{not valid json"))
+    rc_bad = statusline.main([])
+    out_bad = capsys.readouterr().out
+    assert rc_bad == 0
+    assert out_bad == ""
+
+    # Empty stdin fails open with "" and exit 0
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    rc_empty = statusline.main([])
+    out_empty = capsys.readouterr().out
+    assert rc_empty == 0
+    assert out_empty == ""
+
+
+def test_statusline_context_thresholds_and_accessibility_markers(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import statusline
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("BETTER_AGY_ASCII", raising=False)
+
+    def make_payload(pct: float) -> dict:
+        return {
+            "model": {"display_name": "Claude Sonnet 4"},
+            "context_window": {
+                "context_window_size": 100000,
+                "used_percentage": pct,
+                "total_input_tokens": int(pct * 1000),
+                "total_output_tokens": 0,
+            },
+            "quota": {
+                "3p-5h": {"remaining_fraction": 0.5},
+                "3p-weekly": {"remaining_fraction": 0.5},
+            },
+        }
+
+    green = statusline.render_statusline(make_payload(59.0), terminal_width=80)
+    yellow = statusline.render_statusline(make_payload(60.0), terminal_width=80)
+    yellow_edge = statusline.render_statusline(make_payload(85.0), terminal_width=80)
+    red = statusline.render_statusline(make_payload(86.0), terminal_width=80)
+
+    assert "\x1b[32m" in green and "!" not in _strip_ansi(green)
+    assert "\x1b[33m" in yellow and "!" not in _strip_ansi(yellow)
+    assert "\x1b[33m" in yellow_edge and "!" not in _strip_ansi(yellow_edge)
+    assert "\x1b[31m" in red and "86%!" in _strip_ansi(red)
+
+    # NO_COLOR disables ANSI while keeping "!" accessibility marker
+    monkeypatch.setenv("NO_COLOR", "1")
+    no_color_red = statusline.render_statusline(make_payload(86.0), terminal_width=80)
+    assert "\x1b[" not in no_color_red
+    assert "86%!" in no_color_red
+
+    # No decorative emojis in statusline output
+    for sample in (green, yellow, red, no_color_red):
+        assert all(ord(ch) < 0x1F300 for ch in _strip_ansi(sample))
+
+
+def test_statusline_quota_gemini_vs_3p_and_stale_cache():
+    import statusline
+
+    gemini_payload = {
+        "model": {"display_name": "Gemini 2.5 Flash (Low)"},
+        "quota": {
+            "gemini-5h": {"remaining_fraction": 0.82},
+            "gemini-weekly": {"remaining_fraction": 0.44},
+            "3p-5h": {"remaining_fraction": 0.1},
+            "3p-weekly": {"remaining_fraction": 0.1},
+        },
+    }
+    assert statusline.select_quota_buckets(gemini_payload, None, now=1000.0) == (82, 44, False)
+
+    null_model_payload = {"model": None, "quota": gemini_payload["quota"]}
+    assert statusline.select_quota_buckets(null_model_payload, None, now=1000.0) == (82, 44, False)
+
+    claude_payload = {
+        "model": {"display_name": "Claude Opus 4 (Max)"},
+        "quota": {
+            "gemini-5h": {"remaining_fraction": 0.99},
+            "gemini-weekly": {"remaining_fraction": 0.99},
+            "3p-5h": {"remaining_fraction": 0.18},
+            "3p-weekly": {"remaining_fraction": 0.31},
+        },
+    }
+    assert statusline.select_quota_buckets(claude_payload, None, now=1000.0) == (18, 31, False)
+
+    # Single missing or disabled bucket renders "--"
+    partial_payload = {
+        "model": "Claude Sonnet 4",
+        "quota": {
+            "3p-5h": {"remaining_fraction": 0.5, "disabled": True},
+            "3p-weekly": {"remaining_fraction": 0.31},
+        },
+    }
+    rendered_partial = statusline.render_statusline(
+        partial_payload, ascii_only=True, terminal_width=80
+    )
+    assert "5h -- * 7d 31%" in rendered_partial
+
+    # Missing stdin quota falls back to cached_usage; age > 300s sets is_stale=True and appends "~"
+    no_quota_payload = {"model": "Claude Sonnet 4 (Medium)"}
+    cached = {
+        "schema_version": 1,
+        "fetched_at": 100.0,
+        "buckets": {
+            "3p-5h": {"remaining_fraction": 0.18},
+            "3p-weekly": {"remaining_fraction": 0.31},
+        },
+    }
+    assert statusline.select_quota_buckets(no_quota_payload, cached, now=350.0) == (18, 31, False)
+    assert statusline.select_quota_buckets(no_quota_payload, cached, now=401.0) == (18, 31, True)
+
+    rendered_stale = statusline.render_statusline(
+        no_quota_payload, cached_usage=cached, now=401.0, ascii_only=False, terminal_width=80
+    )
+    assert "5h 18% · 7d 31%~" in _strip_ansi(rendered_stale)
+
+
+def test_statusline_refresh_usage_writes_schema_version_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import statusline
+
+    lock_path = tmp_path / "usage_refresh.lock"
+    lock_path.write_text("1234\n", encoding="utf-8")
+
+    # Failure path: agy fails -> lock is retained for 30s TTL cooldown
+    def fail_run(*args, **kwargs):
+        raise FileNotFoundError("agy not found")
+
+    monkeypatch.setattr(subprocess, "run", fail_run)
+    rc_fail = statusline.refresh_usage_cache(tmp_path)
+    assert rc_fail != 0
+    assert lock_path.exists()
+    assert not (tmp_path / "usage_cache.json").exists()
+
+    # Success path: agy usage --json returns valid schema -> cache written and lock released
+    agy_output = {
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini",
+                        "buckets": [
+                            {
+                                "id": "gemini-5h",
+                                "window": "5h",
+                                "remaining_fraction": 0.72,
+                                "reset_time": "2026-12-10T23:00:00Z",
+                            },
+                            {
+                                "id": "gemini-weekly",
+                                "window": "7d",
+                                "remaining_fraction": 0.64,
+                            },
+                        ],
+                    },
+                    {
+                        "name": "Third Party",
+                        "buckets": [
+                            {
+                                "id": "3p-5h",
+                                "window": "5h",
+                                "remaining_fraction": 0.55,
+                            }
+                        ],
+                    },
+                ]
+            },
+        }
+    }
+
+    def ok_run(*args, **kwargs):
+        return subprocess.CompletedProcess(
+            args=args[0], returncode=0, stdout=json.dumps(agy_output), stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", ok_run)
+    rc_ok = statusline.refresh_usage_cache(tmp_path)
+    assert rc_ok == 0
+    assert not lock_path.exists()
+
+    cache_file = tmp_path / "usage_cache.json"
+    assert cache_file.is_file()
+    cache_data = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert cache_data["schema_version"] == 1
+    assert isinstance(cache_data["fetched_at"], float)
+    assert cache_data["buckets"]["gemini-5h"]["remaining_fraction"] == pytest.approx(0.72)
+    assert cache_data["buckets"]["gemini-5h"]["reset_time"] == "2026-12-10T23:00:00Z"
+    assert cache_data["buckets"]["3p-5h"]["remaining_fraction"] == pytest.approx(0.55)
+
+
+def test_statusline_width_tiers_and_ascii_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import statusline
+
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.delenv("BETTER_AGY_ASCII", raising=False)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    (repo / ".git" / "HEAD").write_text("ref: refs/heads/develop\n", encoding="utf-8")
+
+    payload = {
+        "model": {"display_name": "Claude Sonnet 4 (XHigh)"},
+        "context_window": {
+            "context_window_size": 200000,
+            "current_usage": {
+                "input_tokens": 50000,
+                "cache_creation_input_tokens": 10000,
+                "cache_read_input_tokens": 15000,
+                "output_tokens": 5000,
+            },
+        },
+        "quota": {
+            "3p-5h": {"remaining_fraction": 0.8},
+            "3p-weekly": {"remaining_fraction": 0.6},
+        },
+        "workspace": {"current_dir": str(repo)},
+    }
+
+    wide = statusline.render_statusline(payload, terminal_width=100)
+    assert wide.startswith("Claude Sonnet 4 develop | CTX [")
+    assert "40% (80k/200k) | 5h 80% · 7d 60%" in wide
+    assert "█" in wide and "░" in wide
+
+    medium = statusline.render_statusline(payload, terminal_width=80)
+    assert medium == "Claude Sonnet 4 | CTX 40% | 5h 80% · 7d 60%"
+
+    narrow = statusline.render_statusline(payload, terminal_width=50)
+    assert narrow == "CTX 40% | 5h 80% 7d 60%"
+
+    monkeypatch.setenv("BETTER_AGY_ASCII", "1")
+    wide_ascii = statusline.render_statusline(payload, terminal_width=100)
+    assert "#" in wide_ascii and "-" in wide_ascii
+    assert "█" not in wide_ascii and "░" not in wide_ascii and "·" not in wide_ascii
+    assert "5h 80% * 7d 60%" in wide_ascii
+
+
+def test_statusline_narrow_truncation_preserves_reset_and_marker(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import statusline
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("BETTER_AGY_ASCII", raising=False)
+
+    payload = {
+        "model": {"display_name": "Claude Opus 4"},
+        "context_window": {
+            "context_window_size": 100000,
+            "used_percentage": 88.0,
+        },
+        "quota": {
+            "3p-5h": {"remaining_fraction": 0.18},
+            "3p-weekly": {"remaining_fraction": 0.31},
+        },
+    }
+
+    # Narrow enough to force truncation of the <70 suffix ("CTX 88%! | 5h 18% 7d 31%" is 24 chars)
+    out = statusline.render_statusline(payload, terminal_width=18)
+    stripped = _strip_ansi(out)
+    assert len(stripped) <= 18
+    assert out.endswith("\x1b[0m")
+    assert "88%!" in stripped
+
+    # Also verify terminal_width=32 keeps <=32 stripped and retains "!"
+    out32 = statusline.render_statusline(payload, terminal_width=32)
+    stripped32 = _strip_ansi(out32)
+    assert len(stripped32) <= 32
+    assert "88%!" in stripped32
+
+
+def test_statusline_debug_stdin_writes_file_not_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    import statusline
+
+    monkeypatch.setenv("BETTER_AGY_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("BETTER_AGY_DEBUG_STDIN", "1")
+    monkeypatch.setenv("NO_COLOR", "1")
+
+    payload = {
+        "model": {"display_name": "Gemini 2.5 Pro"},
+        "context_window": {"context_window_size": 100000, "used_percentage": 25.0},
+        "quota": {
+            "gemini-5h": {"remaining_fraction": 0.9},
+            "gemini-weekly": {"remaining_fraction": 0.8},
+        },
+        "terminal_width": 80,
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+
+    rc = statusline.main([])
+    out = capsys.readouterr().out
+    assert rc == 0
+    lines = out.strip().splitlines()
+    assert len(lines) == 1
+    assert "Gemini 2.5 Pro | CTX 25% | 5h 90% · 7d 80%" == lines[0]
+
+    dump_file = tmp_path / "last_statusline_stdin.json"
+    assert dump_file.is_file()
+    assert json.loads(dump_file.read_text(encoding="utf-8")) == payload
+
+    # Also verify --dump-stdin works without BETTER_AGY_DEBUG_STDIN
+    monkeypatch.delenv("BETTER_AGY_DEBUG_STDIN", raising=False)
+    dump_file.unlink()
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    rc2 = statusline.main(["--dump-stdin"])
+    assert rc2 == 0
+    assert dump_file.is_file()
+    out2 = capsys.readouterr().out.strip().splitlines()
+    assert len(out2) == 1
+
+
+def test_statusline_background_refresh_spawn_and_cooldown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    import statusline
+
+    monkeypatch.setenv("BETTER_AGY_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setenv("COLUMNS", "80")
+
+    spawned: list[tuple[list[str], dict]] = []
+
+    def fake_popen(cmd, **kwargs):
+        spawned.append((cmd, kwargs))
+
+        class _DummyProc:
+            pid = 9999
+
+        return _DummyProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    payload = {
+        "model": {"display_name": "Claude Sonnet 4"},
+        "context_window": {
+            "context_window_size": 2_000_000,
+            "total_input_tokens": 1_500_000,
+            "total_output_tokens": 0,
+            "current_usage": None,
+        },
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    rc1 = statusline.main([])
+    out1 = capsys.readouterr().out
+    assert rc1 == 0
+    assert "75%" in out1
+    assert len(spawned) == 1
+    assert spawned[0][0][-1] == "--refresh-usage"
+    assert spawned[0][1]["stdin"] == subprocess.DEVNULL
+    assert spawned[0][1]["close_fds"] is True
+    assert (tmp_path / "usage_refresh.lock").exists()
+
+    # Second call while lock is active within 30s TTL must NOT spawn another child
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    rc2 = statusline.main([])
+    _ = capsys.readouterr()
+    assert rc2 == 0
+    assert len(spawned) == 1
+
+    # Also test 1.5M formatting directly
+    pct, used_s, max_s = statusline.extract_context_metrics(payload)
+    assert pct == pytest.approx(75.0)
+    assert used_s == "1.5M"
+    assert max_s == "2.0M"
+
+    # --refresh-usage CLI dispatch returns 1 when agy fails
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError("agy")))
+    assert statusline.main(["--refresh-usage"]) == 1
+
