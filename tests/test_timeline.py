@@ -756,3 +756,45 @@ def test_timeline_prune_removes_expired_sessions(
     assert cli_prune["kept_sessions"] == 1
 
 
+def test_timeline_cli_diff_and_dry_run_from_subdirectory(
+    tmp_path: Path,
+    isolated_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo = tmp_path / "subdir_proj"
+    sub = repo / "sub"
+    sub.mkdir(parents=True)
+    (repo / "root.txt").write_text("v1\n", encoding="utf-8")
+    (sub / "nested.txt").write_text("n1\n", encoding="utf-8")
+
+    snap0 = timeline_hook.capture_snapshot(
+        repo,
+        isolated_data_dir,
+        session_id="sess-subdir-01",
+        event="PreToolUse",
+        tool_name="edit_file",
+    )
+    assert snap0 is not None
+
+    (repo / "root.txt").write_text("v2\n", encoding="utf-8")
+    (sub / "added.txt").write_text("sub-new\n", encoding="utf-8")
+    (repo / "top_added.txt").write_text("top-new\n", encoding="utf-8")
+
+    monkeypatch.chdir(sub)
+
+    diff_text = timeline_cli.diff_snapshot(
+        repo, isolated_data_dir, snap0["id"], target="working-tree"
+    )
+    assert "root.txt" in diff_text
+    assert "+v2" in diff_text
+    assert "sub/added.txt" in diff_text
+    assert "top_added.txt" in diff_text
+
+    dry_res = timeline_cli.restore_snapshot(
+        repo, isolated_data_dir, snap0["id"], apply=False
+    )
+    assert dry_res["applied"] is False
+    assert dry_res["deleted"] == ["sub/added.txt", "top_added.txt"]
+
+
+

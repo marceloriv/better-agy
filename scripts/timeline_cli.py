@@ -112,6 +112,7 @@ def _list_filtered_working_tree_paths(git_dir: Path, repo_root: Path) -> list[st
             ["ls-files", "--others", "--exclude-standard", "-z"],
             work_tree=repo_root,
             index_file=temp_idx,
+            cwd=repo_root,
         )
     raw_paths = [
         chunk.decode("utf-8", errors="surrogateescape")
