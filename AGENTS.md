@@ -174,7 +174,7 @@ Alineación con ISO/IEC 27001 (confidencialidad, integridad, disponibilidad) y c
 - A05 Inyección: SQL/NoSQL/LDAP: (no aplica: sin base de datos ni directorio). Command injection: los subprocesos (git, TTS, validación de Python) usan lista de argumentos sin `shell=True`; nunca concatenar input del agente o del usuario en una cadena de shell.
 - A06 Diseño inseguro: antes de una feature que ejecute comandos, escriba fuera de `scripts/` o restaure archivos, hacer un threat model básico contra las fronteras de arriba. Autenticación, pagos y datos sensibles: (no aplica: el plugin no los maneja).
 - A07 Fallos de autenticación: (no aplica: sin autenticación ni sesiones propias).
-- A08 Fallos de integridad de software/datos: sin deserialización insegura (solo `json.loads`, sin `pickle` ni `eval`/`exec`); el estado de runtime se escribe de forma atómica (`atomic_write_text`). Pipeline CI/CD y updates firmados: (no aplica: sin CI/CD; el plugin se distribuye desde el repositorio con `agy plugin install .`).
+- A08 Fallos de integridad de software/datos: sin deserialización insegura (solo `json.loads`, sin `pickle` ni `eval`/`exec`); el estado de runtime se escribe de forma atómica (`atomic_write_text`). Pipeline CI/CD y updates firmados: (no aplica: sin CI/CD; el plugin se distribuye desde el repositorio con `agy plugin install https://github.com/marceloriv/better-agy` (o `agy plugin install .` desde un clon local)).
 - A09 Fallos de logging y alertado: `narrator.log` y `timeline.log` están acotados en tamaño (`append_bounded_log`) y no deben registrar texto sin sanitizar ni contenido de archivos. Alertas por eventos de seguridad: (no aplica: sin infraestructura de monitoreo; plugin local).
 - A10 Manejo indebido de condiciones excepcionales: los hooks fallan abiertos y sin stack trace al agente (el hook `PreToolUse` responde siempre `{"decision": "allow"}` aunque falle; el detalle va al log). El hook solo observa y nunca bloquea herramientas, por lo que un fallo no deja una acción insegura habilitada.
 
@@ -393,7 +393,7 @@ Este bloque es el que un agente debe poder aplicar sin interpretar: si una acci�
 
 ## 13. Deploy
 
-(no aplica: `better-agy` se distribuye como plugin de Antigravity CLI (`agy plugin install .`) sin pipeline de deploy a servidor ni ambientes staging/producción; no hay comandos de staging, producción ni rollback).
+(no aplica: `better-agy` se distribuye como plugin de Antigravity CLI (`agy plugin install https://github.com/marceloriv/better-agy`, o `agy plugin install .` desde un clon local) sin pipeline de deploy a servidor ni ambientes staging/producción; no hay comandos de staging, producción ni rollback).
 
 ## 14. Monorepo
 
