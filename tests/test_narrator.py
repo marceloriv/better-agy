@@ -318,6 +318,18 @@ def test_narrator_cooldown_and_stop_gates_and_tts_args(
     assert res3 == {}
     assert spoken_calls == ["Turno uno listo.", "Turno tres listo."]
 
+    # A different transcript replaces the stored offsets (no unbounded growth)
+    other = tmp_path / "other.jsonl"
+    other.write_text("", encoding="utf-8")
+    narrator_hook.process_stop_event(
+        {"hook_event_name": "Stop", "transcriptPath": str(other)},
+        data_dir=tmp_path,
+        now=1010.0,
+        spawn_tts=fake_spawn,
+    )
+    runtime_3 = json.loads((tmp_path / "narrator_runtime.json").read_text(encoding="utf-8"))
+    assert list(runtime_3["offsets"]) == [str(other)]
+
     log_lines = (tmp_path / "narrator.log").read_text(encoding="utf-8").splitlines()
     assert any("[spoken] Turno uno listo." in line for line in log_lines)
     assert any("[cooldown] Turno dos en cooldown." in line for line in log_lines)
