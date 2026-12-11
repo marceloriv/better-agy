@@ -300,7 +300,10 @@ def test_statusline_refresh_usage_writes_schema_version_cache(
         }
     }
 
+    seen: list[float | None] = []
+
     def ok_run(*args, **kwargs):
+        seen.append(kwargs.get("timeout"))
         return subprocess.CompletedProcess(
             args=args[0], returncode=0, stdout=json.dumps(agy_output), stderr=""
         )
@@ -308,6 +311,8 @@ def test_statusline_refresh_usage_writes_schema_version_cache(
     monkeypatch.setattr(subprocess, "run", ok_run)
     rc_ok = statusline.refresh_usage_cache(tmp_path)
     assert rc_ok == 0
+    # agy usage --json takes 7-12 s; the timeout must allow it but stay under the lock TTL.
+    assert 12 < seen[0] < statusline._USAGE_LOCK_TTL
     assert not lock_path.exists()
 
     cache_file = tmp_path / "usage_cache.json"
