@@ -484,7 +484,7 @@ def main(argv: list[str] | None = None) -> int:
             result = prune_all(repo_root, data_dir, days=args.days, keep=args.keep)
             sys.stdout.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
             return 0
-    except (KeyError, ValueError, FileNotFoundError, RuntimeError, subprocess.SubprocessError) as exc:
+    except (KeyError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 1
 

@@ -132,7 +132,10 @@ def _validate_python_candidate(python_cmd: str) -> Path:
 
     direct_path = Path(raw)
     if direct_path.is_file():
-        resolved = direct_path.resolve()
+        try:
+            resolved = direct_path.resolve()
+        except OSError as exc:
+            raise ValueError(f"Failed to resolve Python path {raw}: {exc}") from exc
     else:
         if any(ch.isspace() for ch in raw):
             raise ValueError("Python command must be a single executable path or name.")
@@ -143,7 +146,13 @@ def _validate_python_candidate(python_cmd: str) -> Path:
             raise ValueError(f"Python executable not found on PATH: {raw}")
         if any(ch in _FORBIDDEN_PYTHON_CHARS or ord(ch) < 32 for ch in found):
             raise ValueError("Resolved Python path contains disallowed characters.")
-        resolved = Path(found).resolve()
+        try:
+            resolved = Path(found).resolve()
+        except OSError as exc:
+            raise ValueError(f"Failed to resolve Python path {found}: {exc}") from exc
+
+    if any(ch in _FORBIDDEN_PYTHON_CHARS or ord(ch) < 32 for ch in str(resolved)):
+        raise ValueError("Resolved Python path contains disallowed characters.")
 
     if not resolved.is_file():
         raise ValueError(f"Python path is not a regular file: {resolved}")

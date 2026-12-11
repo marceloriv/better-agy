@@ -150,13 +150,18 @@ def test_hooks_json_antigravity_flat_schema():
         for hook in hook_list:
             assert hook["type"] == "command"
             assert hook["command"].startswith('"./scripts/pyrun.cmd" ./scripts/')
+            assert hook["command"].endswith("timeline_hook.py")
+            assert hook["timeout"] == 10
             assert "\\" not in hook["command"]
 
     stop_list = cfg["Stop"]
     assert isinstance(stop_list, list) and len(stop_list) == 2
-    for hook in stop_list:
+    expected_stop_scripts = ("timeline_hook.py", "narrator_hook.py")
+    for hook, expected_script in zip(stop_list, expected_stop_scripts):
         assert hook["type"] == "command"
         assert hook["command"].startswith('"./scripts/pyrun.cmd" ./scripts/')
+        assert hook["command"].endswith(expected_script)
+        assert hook["timeout"] == 10
         assert "\\" not in hook["command"]
 
 
@@ -220,6 +225,44 @@ def test_pyrun_launcher_single_execution_and_override(tmp_path: Path):
     proc2 = _invoke_pyrun(pyrun, target_script, counter2, env2)
     assert proc2.returncode == 7, f"stderr={proc2.stderr} stdout={proc2.stdout}"
     assert len(counter2.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_pyrun_falls_back_to_cache_python_path_when_plugin_data_unmigrated(tmp_path: Path):
+    pyrun = REPO_ROOT / "scripts" / "pyrun.cmd"
+    assert pyrun.is_file(), "scripts/pyrun.cmd must exist"
+
+    target_script = tmp_path / "exit7.py"
+    target_script.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "with Path(sys.argv[1]).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write('tick\\n')\n"
+        "raise SystemExit(7)\n",
+        encoding="utf-8",
+    )
+
+    cache_root = tmp_path / "os_cache_root"
+    cache_dir = cache_root / "better-agy"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "python_path").write_text(f"{sys.executable}\n", encoding="utf-8")
+
+    unmigrated_plugin_data = tmp_path / "unmigrated_plugin_data"
+    unmigrated_plugin_data.mkdir()
+    empty_bin = tmp_path / "empty_bin"
+    empty_bin.mkdir()
+
+    env = os.environ.copy()
+    env.pop("BETTER_AGY_DATA_DIR", None)
+    env.pop("BETTER_AGY_PYTHON", None)
+    env["PLUGIN_DATA"] = str(unmigrated_plugin_data)
+    env["LOCALAPPDATA"] = str(cache_root)
+    env["XDG_CACHE_HOME"] = str(cache_root)
+    env["PATH"] = str(empty_bin)
+
+    counter = tmp_path / "cache_fallback_counter.txt"
+    proc = _invoke_pyrun(pyrun, target_script, counter, env)
+    assert proc.returncode == 7, f"stderr={proc.stderr} stdout={proc.stdout}"
+    assert len(counter.read_text(encoding="utf-8").splitlines()) == 1
 
 
 def test_agy_plugin_validate_strict():
@@ -290,6 +333,21 @@ def test_common_get_data_dir_eliminates_split_brain(monkeypatch, tmp_path: Path)
     ) == {"last_ts": 999}
 
     monkeypatch.delenv("PLUGIN_DATA", raising=False)
+    assert common.get_data_dir() == plugin_data
+
+    # BETTER_AGY_DATA_DIR takes precedence over PLUGIN_DATA.
+    explicit_dir = tmp_path / "explicit_data"
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
+    monkeypatch.setenv("BETTER_AGY_DATA_DIR", str(explicit_dir))
+    assert common.get_data_dir() == explicit_dir
+
+    # Invalid UTF-8 bytes in plugin_data_dir pointer fail safe without UnicodeDecodeError.
+    monkeypatch.delenv("BETTER_AGY_DATA_DIR", raising=False)
+    monkeypatch.delenv("PLUGIN_DATA", raising=False)
+    (os_cache_dir / "plugin_data_dir").write_bytes(b"\xff\xfe\xfd")
+    assert common.get_data_dir() == os_cache_dir
+
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
     assert common.get_data_dir() == plugin_data
 
 
@@ -413,6 +471,9 @@ def test_skills_frontmatter_and_cross_platform_rules():
     assert "narrator.log" in narrator_body
     assert "narrator_state.json" in narrator_body
     assert "narrator_runtime.json" in narrator_body
+    assert "`spd-say`/`espeak-ng`" in narrator_body
+    assert "`espeak`" not in narrator_body
+    assert "/espeak`" not in narrator_body
     assert "pyrun.cmd" not in narrator_body
 
     timeline_body = (REPO_ROOT / "skills" / "timeline" / "SKILL.md").read_text(

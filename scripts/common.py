@@ -55,7 +55,10 @@ def _persist_pointer_and_migrate(target: Path) -> None:
     cache_dir = get_os_cache_dir()
     pointer = cache_dir / "plugin_data_dir"
     try:
-        current = pointer.read_text(encoding="utf-8").strip() if pointer.is_file() else ""
+        try:
+            current = pointer.read_text(encoding="utf-8").strip() if pointer.is_file() else ""
+        except (OSError, UnicodeDecodeError):
+            current = ""
         if current != str(target):
             atomic_write_text(pointer, f"{target}\n")
     except OSError:
@@ -98,7 +101,7 @@ def get_data_dir() -> Path:
                 target = Path(pointed)
                 target.mkdir(parents=True, exist_ok=True)
                 return target
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         pass
 
     cache_dir.mkdir(parents=True, exist_ok=True)

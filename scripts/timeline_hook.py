@@ -268,6 +268,7 @@ def resolve_repo_root(workspace_paths: list[str] | None) -> Path | None:
     try:
         proc = subprocess.run(
             ["git", "-C", str(resolved), "rev-parse", "--show-toplevel"],
+            env=_git_env(),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -521,6 +522,7 @@ def _capture_snapshot_unlocked(
         ["ls-files", "--others", "--exclude-standard", "-z"],
         work_tree=repo_root,
         index_file=index_file,
+        cwd=repo_root,
     )
     raw_paths = [
         chunk.decode("utf-8", errors="surrogateescape")

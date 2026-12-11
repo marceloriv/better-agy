@@ -797,4 +797,85 @@ def test_timeline_cli_diff_and_dry_run_from_subdirectory(
     assert dry_res["deleted"] == ["sub/added.txt", "top_added.txt"]
 
 
+def test_timeline_capture_snapshot_and_hook_from_subdir_and_unrelated_cwd(
+    tmp_path: Path,
+    isolated_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo = tmp_path / "cwd_proj"
+    sub = repo / "sub"
+    sub.mkdir(parents=True)
+    (repo / "root.txt").write_text("root-v1\n", encoding="utf-8")
+    (sub / "nested.txt").write_text("nested-v1\n", encoding="utf-8")
+
+    # Subdirectory CWD must still capture repo-root-relative files (including root.txt).
+    monkeypatch.chdir(sub)
+    snap0 = timeline_hook.capture_snapshot(
+        repo,
+        isolated_data_dir,
+        session_id="sess-cwd-01",
+        event="PreToolUse",
+        tool_name="edit_file",
+    )
+    assert snap0 is not None
+    paths = timeline_hook.get_timeline_paths(isolated_data_dir, repo, "sess-cwd-01")
+    tree0 = _ls_tree_names(paths["git_dir"], snap0["tree_sha"])
+    assert {"root.txt", "sub/nested.txt"}.issubset(tree0)
+
+    # Unrelated CWD (simulating hooks.json running from plugin root) must capture full repo tree.
+    unrelated = tmp_path / "unrelated_plugin_root"
+    unrelated.mkdir()
+    monkeypatch.chdir(unrelated)
+    (repo / "root.txt").write_text("root-v2\n", encoding="utf-8")
+    res = timeline_hook.handle_hook_event(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": "sess-cwd-01",
+            "workspacePaths": [str(repo)],
+            "toolCall": {"name": "edit_file", "args": {"TargetFile": str(repo / "root.txt")}},
+        },
+        data_dir=isolated_data_dir,
+    )
+    assert res == {}
+    entries = _read_jsonl(paths["jsonl_file"])
+    assert len(entries) == 2
+    tree1 = _ls_tree_names(paths["git_dir"], entries[1]["tree_sha"])
+    assert {"root.txt", "sub/nested.txt"}.issubset(tree1)
+    assert "root.txt" in entries[1]["changed_files"]
+
+
+def test_timeline_resolve_repo_root_ignores_inherited_git_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    git_repo = tmp_path / "git_proj"
+    git_repo.mkdir()
+    subprocess.run(["git", "init", str(git_repo)], check=True, capture_output=True)
+    sub = git_repo / "nested" / "pkg"
+    sub.mkdir(parents=True)
+
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "nonexistent_git_dir"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path / "nonexistent_work_tree"))
+    assert timeline_hook.resolve_repo_root([str(sub)]) == git_repo.resolve()
+
+
+def test_timeline_cli_main_catches_oserror(
+    tmp_path: Path,
+    isolated_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    repo = tmp_path / "locked_proj"
+    repo.mkdir()
+
+    def _raise_locked(*args: Any, **kwargs: Any) -> Any:
+        raise PermissionError("file is locked by another process")
+
+    monkeypatch.setattr(timeline_cli, "list_snapshots", _raise_locked)
+    rc = timeline_cli.main(["--repo", str(repo), "list"])
+    assert rc == 1
+    assert "Error:" in capsys.readouterr().err
+
+
+
 

@@ -711,3 +711,81 @@ def test_set_python_override_writes_plugin_data_without_touching_hooks_json(
     assert install_statusline.main(["--set-python", sys.executable]) == 0
     assert hooks_path.read_bytes() == hooks_before
 
+
+def test_statusline_null_usage_buckets_nan_tokens_and_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import install_statusline
+    import statusline
+
+    assert statusline._extract_usage_buckets({"command": None}) is None
+    assert statusline._extract_usage_buckets({"command": {"data": None}}) is None
+    assert statusline._extract_usage_buckets({"command": {"data": {"groups": None}}}) is None
+
+    nan = float("nan")
+    inf = float("inf")
+    assert statusline._is_number(nan) is False
+    assert statusline._is_number(inf) is False
+    assert statusline._to_int(nan) == 0
+    assert statusline._to_int(inf) == 0
+
+    nan_payload = {
+        "model": {"display_name": "Gemini 2.5 Pro"},
+        "context_window": {
+            "context_window_size": nan,
+            "used_percentage": nan,
+            "current_usage": {
+                "input_tokens": nan,
+                "cache_creation_input_tokens": inf,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 0,
+            },
+        },
+        "quota": {
+            "gemini-5h": {"remaining_fraction": nan},
+            "gemini-weekly": {"remaining_fraction": inf},
+        },
+    }
+    rendered = statusline.render_statusline(
+        nan_payload, ascii_only=True, terminal_width=100
+    )
+    assert "0%" in rendered
+    assert "5h -- * 7d --" in rendered
+
+    # _resolve_terminal_width ignores bool True
+    assert statusline._resolve_terminal_width({"terminal_width": 95}, True) == 95  # type: ignore[arg-type]
+
+    # _resolve_workspace_dir falls back to cwd when current_dir is whitespace or non-string
+    fallback_dir = tmp_path / "fallback_repo"
+    fallback_dir.mkdir()
+    assert (
+        statusline._resolve_workspace_dir(
+            {"workspace": {"current_dir": "   "}, "cwd": str(fallback_dir)}
+        )
+        == fallback_dir
+    )
+    assert (
+        statusline._resolve_workspace_dir(
+            {"workspace": {"current_dir": 123}, "cwd": str(fallback_dir)}
+        )
+        == fallback_dir
+    )
+
+    # _validate_python_candidate wraps resolve() OSError as ValueError and re-checks forbidden chars
+    with monkeypatch.context() as mp:
+        def _raise_oserror(self: Path, strict: bool = False) -> Path:
+            raise OSError("broken symlink")
+
+        mp.setattr(Path, "resolve", _raise_oserror)
+        with pytest.raises(ValueError):
+            install_statusline._validate_python_candidate(sys.executable)
+
+    with monkeypatch.context() as mp:
+        def _return_forbidden(self: Path, strict: bool = False) -> Path:
+            return Path("C:/bad$dir/python.exe")
+
+        mp.setattr(Path, "resolve", _return_forbidden)
+        with pytest.raises(ValueError):
+            install_statusline._validate_python_candidate(sys.executable)
+
+

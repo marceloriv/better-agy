@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -38,13 +39,17 @@ _BAR_WIDTH = 10
 
 
 def _to_int(value: Any) -> int:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    if _is_number(value):
         return int(value)
     return 0
 
 
 def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
 
 
 def _format_tokens(count: int) -> str:
@@ -202,7 +207,11 @@ def select_quota_buckets(
 def _resolve_terminal_width(
     payload: dict[str, Any], terminal_width: int | None
 ) -> int:
-    if isinstance(terminal_width, int) and terminal_width > 0:
+    if (
+        isinstance(terminal_width, int)
+        and not isinstance(terminal_width, bool)
+        and terminal_width > 0
+    ):
         return terminal_width
     payload_width = payload.get("terminal_width")
     if isinstance(payload_width, int) and not isinstance(payload_width, bool) and payload_width > 0:
@@ -220,11 +229,12 @@ def _resolve_terminal_width(
 
 def _resolve_workspace_dir(payload: dict[str, Any]) -> Path | None:
     ws = payload.get("workspace")
-    ws_str = ws.get("current_dir") if isinstance(ws, dict) else None
-    if not ws_str:
-        ws_str = payload.get("cwd")
-    if isinstance(ws_str, str) and ws_str.strip():
-        return Path(ws_str)
+    ws_raw = ws.get("current_dir") if isinstance(ws, dict) else None
+    if isinstance(ws_raw, str) and ws_raw.strip():
+        return Path(ws_raw.strip())
+    cwd_raw = payload.get("cwd")
+    if isinstance(cwd_raw, str) and cwd_raw.strip():
+        return Path(cwd_raw.strip())
     return None
 
 
@@ -302,11 +312,15 @@ def _retain_cooldown_lock(lock_path: Path) -> None:
 
 
 def _extract_usage_buckets(parsed: Any) -> dict[str, dict[str, Any]] | None:
-    groups = (
-        parsed.get("command", {}).get("data", {}).get("groups")
-        if isinstance(parsed, dict)
-        else None
-    )
+    if not isinstance(parsed, dict):
+        return None
+    cmd = parsed.get("command")
+    if not isinstance(cmd, dict):
+        return None
+    data = cmd.get("data")
+    if not isinstance(data, dict):
+        return None
+    groups = data.get("groups")
     if not isinstance(groups, list):
         return None
     buckets: dict[str, dict[str, Any]] = {}

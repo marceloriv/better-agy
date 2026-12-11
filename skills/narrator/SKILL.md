@@ -26,7 +26,7 @@ Resolve all script paths relative to this skill's directory (`skills/narrator/`)
 - **Default state:** `off` until explicitly turned `on` via `narrator_toggle.py`.
 - **Cooldown:** Enforces a 3-second cooldown between spoken responses.
 - **Sanitization:** Extracts the latest `PLANNER_RESPONSE` from the transcript and deterministically cleans it to `<= 200` characters (strips code fences, inline code, markdown formatting, URLs, and file paths).
-- **Audio output:** Spawns native OS TTS asynchronously in the background (`System.Speech` on Windows, `say` on macOS, `spd-say`/`espeak-ng`/`espeak` on Linux).
+- **Audio output:** Spawns native OS TTS asynchronously in the background (`System.Speech` on Windows, `say` on macOS, `spd-say`/`espeak-ng` on Linux).
 
 ## Troubleshooting
 

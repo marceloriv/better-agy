@@ -259,9 +259,13 @@ def _spawn_tts(text: str) -> bool:
         try:
             proc.stdin.write(stdin_bytes)
             proc.stdin.flush()
-            proc.stdin.close()
         except (BrokenPipeError, OSError):
             pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
 
     return True
 
@@ -319,10 +323,21 @@ def process_stop_event(
         or payload.get("event")
         or payload.get("hookEventName")
     )
-    if isinstance(event_name, str) and event_name and event_name != "Stop":
+    if event_name and (not isinstance(event_name, str) or event_name != "Stop"):
         return {}
 
-    if payload.get("stop_hook_active") or payload.get("stopHookActive"):
+    if (
+        payload.get("continuationActive")
+        or payload.get("continuation_active")
+        or payload.get("stop_hook_active")
+        or payload.get("stopHookActive")
+    ):
+        return {}
+
+    termination_reason = (
+        payload.get("terminationReason") or payload.get("termination_reason")
+    )
+    if termination_reason in {"USER_CANCELED", "ERROR"}:
         return {}
 
     target_dir = data_dir if data_dir is not None else get_data_dir()

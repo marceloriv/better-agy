@@ -375,3 +375,95 @@ def test_narrator_cooldown_and_stop_gates_and_tts_args(
     monkeypatch.setattr(sys, "stdin", io.StringIO("{not json"))
     assert narrator_hook.main([]) == 0
     assert json.loads(capsys.readouterr().out) == {}
+
+
+def test_narrator_agy_stop_gates_non_string_event_and_stdin_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import narrator_hook
+    import narrator_toggle
+
+    narrator_toggle.set_narrator_enabled(True, tmp_path)
+    transcript = tmp_path / "gates.jsonl"
+    transcript.write_text(
+        json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Respuesta lista."})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    spoken_calls: list[str] = []
+
+    def fake_spawn(text: str) -> bool:
+        spoken_calls.append(text)
+        return True
+
+    blocked_payloads = [
+        {"hookEventName": "Stop", "continuationActive": True, "transcriptPath": str(transcript)},
+        {"hookEventName": "Stop", "continuation_active": True, "transcriptPath": str(transcript)},
+        {"hookEventName": "Stop", "stopHookActive": True, "transcriptPath": str(transcript)},
+        {"hookEventName": "Stop", "terminationReason": "USER_CANCELED", "transcriptPath": str(transcript)},
+        {"hookEventName": "Stop", "terminationReason": "ERROR", "transcriptPath": str(transcript)},
+        {"hookEventName": "Stop", "termination_reason": "USER_CANCELED", "transcriptPath": str(transcript)},
+        {"hookEventName": "Stop", "termination_reason": "ERROR", "transcriptPath": str(transcript)},
+        {"hookEventName": 123, "transcriptPath": str(transcript)},
+        {"hook_event_name": ["Stop"], "transcriptPath": str(transcript)},
+    ]
+    for payload in blocked_payloads:
+        assert (
+            narrator_hook.process_stop_event(
+                payload, data_dir=tmp_path, now=1000.0, spawn_tts=fake_spawn
+            )
+            == {}
+        )
+    assert spoken_calls == []
+
+    # Valid Stop event with normal terminationReason still speaks.
+    assert (
+        narrator_hook.process_stop_event(
+            {
+                "hookEventName": "Stop",
+                "continuationActive": False,
+                "terminationReason": "COMPLETE",
+                "transcriptPath": str(transcript),
+            },
+            data_dir=tmp_path,
+            now=1000.0,
+            spawn_tts=fake_spawn,
+        )
+        == {}
+    )
+    assert spoken_calls == ["Respuesta lista."]
+
+    # _spawn_tts always closes proc.stdin even when flush raises BrokenPipeError.
+    spawned_procs: list[object] = []
+
+    class _StdinCloseTracker:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def write(self, data: bytes) -> int:
+            return len(data)
+
+        def flush(self) -> None:
+            raise BrokenPipeError("broken pipe")
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _ProcTracker:
+        def __init__(self) -> None:
+            self.stdin = _StdinCloseTracker()
+
+    def fake_popen_tracker(cmd, **kwargs):
+        proc = _ProcTracker()
+        spawned_procs.append(proc)
+        return proc
+
+    with monkeypatch.context() as mp:
+        mp.setattr(narrator_hook.sys, "platform", "win32")
+        mp.setattr(narrator_hook.subprocess, "Popen", fake_popen_tracker)
+        assert narrator_hook._spawn_tts("Cierre seguro") is True
+
+    assert len(spawned_procs) == 1
+    assert spawned_procs[0].stdin.closed is True
+
