@@ -61,7 +61,8 @@ def test_statusline_null_fields_and_worktree_head(tmp_path: Path):
         payload, cached_usage=None, now=1000.0, ascii_only=True, terminal_width=120
     )
     stripped = _strip_ansi(rendered)
-    assert "agy | develop | ctx -------- 0% (0/0)  5h -------- -- | 7d -- | narrator:off" == stripped
+    assert "develop | ctx -------- 0% (0/0)  5h -------- -- | 7d -- | narrator:off" == stripped
+    assert "agy" not in stripped
 
 
 def test_statusline_conversation_title_utf8_and_fail_open(
@@ -99,7 +100,8 @@ def test_statusline_conversation_title_utf8_and_fail_open(
     rc = statusline.main([])
     out = capsys.readouterr().out
     assert rc == 0
-    assert "Gemini 2.5 Pro · main · ctx " in out
+    assert out.startswith("main · ctx ")
+    assert "Gemini 2.5 Pro" not in out
     assert "Corrección" not in out
     assert "40% (40k/100k)" in out
     assert "○ narrator off" in out
@@ -195,6 +197,18 @@ def test_statusline_quota_gemini_vs_3p_and_stale_cache():
         },
     }
     assert statusline.select_quota_buckets(claude_payload, None, now=1000.0) == (18, 31, False)
+
+    rendered_gemini = _strip_ansi(
+        statusline.render_statusline(gemini_payload, now=1000.0, terminal_width=80)
+    )
+    assert "Gemini 2.5 Flash" not in rendered_gemini
+    assert "5h 82% · 7d 44%" in rendered_gemini
+
+    rendered_claude = _strip_ansi(
+        statusline.render_statusline(claude_payload, now=1000.0, terminal_width=80)
+    )
+    assert "Claude Opus 4" not in rendered_claude
+    assert "5h 18% · 7d 31%" in rendered_claude
 
     # Single missing or disabled bucket renders "--"
     partial_payload = {
@@ -341,15 +355,30 @@ def test_statusline_width_tiers_and_ascii_mode(
     wide = statusline.render_statusline(payload, terminal_width=110)
     assert (
         wide
-        == "Claude Sonnet 4 · develop · ctx ━━━───── 40% (80k/200k)"
+        == "develop · ctx ━━━───── 40% (80k/200k)"
         "  5h ━━━━━━── 80% · 7d 60% · ○ narrator off"
     )
 
     medium = statusline.render_statusline(payload, terminal_width=80)
-    assert medium == "Claude Sonnet 4 · ctx ━━━───── 40%  5h 80% · 7d 60% · ○ narrator off"
+    assert medium == "develop · ctx ━━━───── 40%  5h 80% · 7d 60% · ○ narrator off"
 
     narrow = statusline.render_statusline(payload, terminal_width=50)
     assert narrow == "ctx 40% · 5h 80% · 7d 60%"
+
+    for tier_out in (wide, medium, narrow):
+        assert "Claude Sonnet 4" not in tier_out
+
+    no_branch_payload = {k: v for k, v in payload.items() if k != "workspace"}
+    wide_no_branch = statusline.render_statusline(no_branch_payload, terminal_width=110)
+    assert (
+        wide_no_branch
+        == "ctx ━━━───── 40% (80k/200k)"
+        "  5h ━━━━━━── 80% · 7d 60% · ○ narrator off"
+    )
+    medium_no_branch = statusline.render_statusline(no_branch_payload, terminal_width=80)
+    assert medium_no_branch == "ctx ━━━───── 40%  5h 80% · 7d 60% · ○ narrator off"
+    assert "Claude Sonnet 4" not in wide_no_branch
+    assert "Claude Sonnet 4" not in medium_no_branch
 
     # BETTER_AGY_ASCII=1 replaces glyphs only while keeping TrueColor ANSI unless NO_COLOR is set
     monkeypatch.delenv("NO_COLOR", raising=False)
@@ -361,9 +390,10 @@ def test_statusline_width_tiers_and_ascii_mode(
     wide_ascii = _strip_ansi(wide_ascii_colored)
     assert (
         wide_ascii
-        == "Claude Sonnet 4 | develop | ctx ===----- 40% (80k/200k)"
+        == "develop | ctx ===----- 40% (80k/200k)"
         "  5h ======-- 80% | 7d 60% | narrator:on"
     )
+    assert "Claude Sonnet 4" not in wide_ascii
     assert "━" not in wide_ascii and "─" not in wide_ascii and "·" not in wide_ascii
 
     # Exact 8-char context rails at 0% and 100% in both ASCII and Unicode modes
@@ -439,7 +469,8 @@ def test_statusline_debug_stdin_writes_file_not_stdout(
     assert rc == 0
     lines = out.strip().splitlines()
     assert len(lines) == 1
-    assert "Gemini 2.5 Pro · ctx ━━────── 25%  5h 90% · 7d 80% · ○ narrator off" == lines[0]
+    assert "ctx ━━────── 25%  5h 90% · 7d 80% · ○ narrator off" == lines[0]
+    assert "Gemini 2.5 Pro" not in lines[0]
 
     dump_file = tmp_path / "last_statusline_stdin.json"
     assert dump_file.is_file()

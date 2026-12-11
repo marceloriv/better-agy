@@ -372,7 +372,6 @@ def render_statusline(
     use_color = not bool(os.environ.get("NO_COLOR", ""))
     width = _resolve_terminal_width(payload, terminal_width)
 
-    model = format_short_model(payload.get("model"))
     branch = resolve_git_branch(_resolve_workspace_dir(payload))
     pct, used_s, max_s = extract_context_metrics(payload)
     q5, q7, is_stale, reset_5h_secs = _resolve_quota_details(
@@ -380,7 +379,6 @@ def render_statusline(
     )
 
     sep = f" {_paint('|' if use_ascii else '·', _MUTED, use_color)} "
-    model_s = _paint(model, _BOLD_PRIMARY, use_color)
     branch_s = _paint(branch, _MUTED, use_color) if branch else ""
 
     ctx_rail_c, ctx_pct_c, ctx_crit = _ctx_threshold_colors(pct)
@@ -422,15 +420,15 @@ def render_statusline(
         narrator_s = _paint("narrator:off" if use_ascii else "○ narrator off", _MUTED, use_color)
 
     if width >= 110:
-        left_parts = [model_s]
-        if branch_s:
-            left_parts.append(branch_s)
+        left_parts = [branch_s] if branch_s else []
         left_parts.append(f"{ctx_label} {ctx_bar} {ctx_pct_s} {tokens_s}")
         left = sep.join(left_parts)
         right = sep.join([f"{q5_label} {q5_bar} {q5_pct_s}{reset_s}", q7_part, narrator_s])
         line = f"{left}  {right}"
     elif width >= 80:
-        left = f"{model_s}{sep}{ctx_label} {ctx_bar} {ctx_pct_s}"
+        left_parts = [branch_s] if branch_s else []
+        left_parts.append(f"{ctx_label} {ctx_bar} {ctx_pct_s}")
+        left = sep.join(left_parts)
         right = sep.join([f"{q5_label} {q5_pct_s}{reset_s}", q7_part, narrator_s])
         line = f"{left}  {right}"
     else:
