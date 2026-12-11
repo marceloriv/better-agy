@@ -266,6 +266,32 @@ def test_pyrun_falls_back_to_cache_python_path_when_plugin_data_unmigrated(tmp_p
     assert len(counter.read_text(encoding="utf-8").splitlines()) == 1
 
 
+def test_pyrun_uses_data_dir_python_path_override(tmp_path: Path):
+    pyrun = REPO_ROOT / "scripts" / "pyrun.cmd"
+    target_script = tmp_path / "exit7.py"
+    target_script.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "with Path(sys.argv[1]).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write('tick\\n')\n"
+        "raise SystemExit(7)\n",
+        encoding="utf-8",
+    )
+    data_dir = Path(os.environ["BETTER_AGY_DATA_DIR"])
+    (data_dir / "python_path").write_text(f"{sys.executable}\n", encoding="utf-8")
+    empty_bin = tmp_path / "empty_bin"
+    empty_bin.mkdir()
+
+    env = os.environ.copy()
+    env.pop("BETTER_AGY_PYTHON", None)
+    env["PATH"] = str(empty_bin)  # only the override can supply an interpreter
+
+    counter = tmp_path / "override_counter.txt"
+    proc = _invoke_pyrun(pyrun, target_script, counter, env)
+    assert proc.returncode == 7, f"stderr={proc.stderr} stdout={proc.stdout}"
+    assert len(counter.read_text(encoding="utf-8").splitlines()) == 1
+
+
 def test_agy_plugin_validate_strict():
     # Root AGENTS.md is contributor documentation, intentionally not a plugin rule.
     proc = subprocess.run(

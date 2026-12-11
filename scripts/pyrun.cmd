@@ -16,14 +16,10 @@ if not defined DATA_DIR if exist "%CACHE_DIR%\plugin_data_dir" set /p DATA_DIR=<
 if not defined DATA_DIR set "DATA_DIR=%CACHE_DIR%"
 set "PY_FILE_CAND="
 if not defined PY_BIN if exist "%DATA_DIR%\python_path" set /p PY_FILE_CAND=<"%DATA_DIR%\python_path"
-if not defined PY_BIN if defined PY_FILE_CAND if exist "%PY_FILE_CAND%" if not exist "%PY_FILE_CAND%\*" (
-    "%PY_FILE_CAND%" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul && set "PY_BIN=%PY_FILE_CAND%"
-)
+if not defined PY_BIN if defined PY_FILE_CAND if exist "%PY_FILE_CAND%" if not exist "%PY_FILE_CAND%\*" set "PY_BIN=%PY_FILE_CAND%"
 set "PY_CACHE_CAND="
 if not defined PY_BIN if not defined BETTER_AGY_DATA_DIR if defined PLUGIN_DATA if exist "%CACHE_DIR%\python_path" set /p PY_CACHE_CAND=<"%CACHE_DIR%\python_path"
-if not defined PY_BIN if defined PY_CACHE_CAND if exist "%PY_CACHE_CAND%" if not exist "%PY_CACHE_CAND%\*" (
-    "%PY_CACHE_CAND%" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul && set "PY_BIN=%PY_CACHE_CAND%"
-)
+if not defined PY_BIN if defined PY_CACHE_CAND if exist "%PY_CACHE_CAND%" if not exist "%PY_CACHE_CAND%\*" set "PY_BIN=%PY_CACHE_CAND%"
 if not defined PY_BIN if defined SystemRoot for /f "delims=" %%P in ('"%SystemRoot%\System32\where.exe" $PATH:python3 2^>nul') do if not defined PY_BIN if /i not "%%~dpP"=="%LOCALAPPDATA%\Microsoft\WindowsApps\" (
     "%%P" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul && set "PY_BIN=%%P"
 )
@@ -58,11 +54,11 @@ if [ -n "${BETTER_AGY_PYTHON:-}" ] && check_py "$BETTER_AGY_PYTHON"; then
   py_bin="$BETTER_AGY_PYTHON"
 elif [ -f "$data_dir/python_path" ]; then
   IFS= read -r cand < "$data_dir/python_path" || true
-  if check_py "$cand"; then py_bin="$cand"; fi
+  if [ -f "$cand" ] && [ -x "$cand" ]; then py_bin="$cand"; fi
 fi
 if [ -z "$py_bin" ] && [ -z "${BETTER_AGY_DATA_DIR:-}" ] && [ -n "${PLUGIN_DATA:-}" ] && [ -f "$cache_dir/python_path" ]; then
   IFS= read -r cand < "$cache_dir/python_path" || true
-  if check_py "$cand"; then py_bin="$cand"; fi
+  if [ -f "$cand" ] && [ -x "$cand" ]; then py_bin="$cand"; fi
 fi
 if [ -z "$py_bin" ]; then
   for name in python3 python; do
