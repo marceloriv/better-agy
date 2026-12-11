@@ -60,10 +60,8 @@ def test_statusline_null_fields_and_worktree_head(tmp_path: Path):
     rendered = statusline.render_statusline(
         payload, cached_usage=None, now=1000.0, ascii_only=True, terminal_width=120
     )
-    assert "agy develop" in rendered
-    assert "0%" in rendered
-    assert "(0/0)" in rendered
-    assert "5h -- * 7d --" in rendered
+    stripped = _strip_ansi(rendered)
+    assert "agy | develop | ctx -------- 0% (0/0)  5h -------- -- | 7d -- | narrator:off" == stripped
 
 
 def test_statusline_conversation_title_utf8_and_fail_open(
@@ -101,9 +99,10 @@ def test_statusline_conversation_title_utf8_and_fail_open(
     rc = statusline.main([])
     out = capsys.readouterr().out
     assert rc == 0
-    assert "Gemini 2.5 Pro main" in out
+    assert "Gemini 2.5 Pro · main · ctx " in out
     assert "Corrección" not in out
-    assert "40%" in out
+    assert "40% (40k/100k)" in out
+    assert "○ narrator off" in out
 
     # Malformed JSON fails open with "" and exit 0
     monkeypatch.setattr(sys, "stdin", io.StringIO("{not valid json"))
@@ -143,24 +142,29 @@ def test_statusline_context_thresholds_and_accessibility_markers(
             },
         }
 
-    green = statusline.render_statusline(make_payload(59.0), terminal_width=80)
-    yellow = statusline.render_statusline(make_payload(60.0), terminal_width=80)
-    yellow_edge = statusline.render_statusline(make_payload(85.0), terminal_width=80)
-    red = statusline.render_statusline(make_payload(86.0), terminal_width=80)
+    normal = statusline.render_statusline(make_payload(59.0), terminal_width=80)
+    warn = statusline.render_statusline(make_payload(60.0), terminal_width=80)
+    warn_edge = statusline.render_statusline(make_payload(85.0), terminal_width=80)
+    crit = statusline.render_statusline(make_payload(86.0), terminal_width=80)
 
-    assert "\x1b[32m" in green and "!" not in _strip_ansi(green)
-    assert "\x1b[33m" in yellow and "!" not in _strip_ansi(yellow)
-    assert "\x1b[33m" in yellow_edge and "!" not in _strip_ansi(yellow_edge)
-    assert "\x1b[31m" in red and "86%!" in _strip_ansi(red)
+    # TrueColor AA palette: primary #E5E7EB bold, muted #9CA3AF, empty #6B7280,
+    # normal #2DD4BF, warning #F59E0B, critical #FB7185 + "!"
+    assert "\x1b[1;38;2;229;231;235m" in normal
+    assert "\x1b[38;2;156;163;175m" in normal
+    assert "\x1b[38;2;107;114;128m" in normal
+    assert "\x1b[38;2;45;212;191m" in normal and "!" not in _strip_ansi(normal)
+    assert "\x1b[38;2;245;158;11m" in warn and "!" not in _strip_ansi(warn)
+    assert "\x1b[38;2;245;158;11m" in warn_edge and "!" not in _strip_ansi(warn_edge)
+    assert "\x1b[38;2;251;113;133m" in crit and "86%!" in _strip_ansi(crit)
 
     # NO_COLOR disables ANSI while keeping "!" accessibility marker
     monkeypatch.setenv("NO_COLOR", "1")
-    no_color_red = statusline.render_statusline(make_payload(86.0), terminal_width=80)
-    assert "\x1b[" not in no_color_red
-    assert "86%!" in no_color_red
+    no_color_crit = statusline.render_statusline(make_payload(86.0), terminal_width=80)
+    assert "\x1b[" not in no_color_crit
+    assert "86%!" in no_color_crit
 
     # No decorative emojis in statusline output
-    for sample in (green, yellow, red, no_color_red):
+    for sample in (normal, warn, crit, no_color_crit):
         assert all(ord(ch) < 0x1F300 for ch in _strip_ansi(sample))
 
 
@@ -200,10 +204,10 @@ def test_statusline_quota_gemini_vs_3p_and_stale_cache():
             "3p-weekly": {"remaining_fraction": 0.31},
         },
     }
-    rendered_partial = statusline.render_statusline(
-        partial_payload, ascii_only=True, terminal_width=80
+    rendered_partial = _strip_ansi(
+        statusline.render_statusline(partial_payload, ascii_only=True, terminal_width=80)
     )
-    assert "5h -- * 7d 31%" in rendered_partial
+    assert "5h -- | 7d 31%" in rendered_partial
 
     # Missing stdin quota falls back to cached_usage; age > 300s sets is_stale=True and appends "~"
     no_quota_payload = {"model": "Claude Sonnet 4 (Medium)"}
@@ -218,10 +222,12 @@ def test_statusline_quota_gemini_vs_3p_and_stale_cache():
     assert statusline.select_quota_buckets(no_quota_payload, cached, now=350.0) == (18, 31, False)
     assert statusline.select_quota_buckets(no_quota_payload, cached, now=401.0) == (18, 31, True)
 
-    rendered_stale = statusline.render_statusline(
-        no_quota_payload, cached_usage=cached, now=401.0, ascii_only=False, terminal_width=80
+    rendered_stale = _strip_ansi(
+        statusline.render_statusline(
+            no_quota_payload, cached_usage=cached, now=401.0, ascii_only=False, terminal_width=80
+        )
     )
-    assert "5h 18% · 7d 31%~" in _strip_ansi(rendered_stale)
+    assert "5h 18% · 7d 31%~" in rendered_stale
 
 
 def test_statusline_refresh_usage_writes_schema_version_cache(
@@ -256,6 +262,7 @@ def test_statusline_refresh_usage_writes_schema_version_cache(
                                 "window": "5h",
                                 "remaining_fraction": 0.72,
                                 "reset_time": "2026-12-10T23:00:00Z",
+                                "reset_in_seconds": 4694,
                             },
                             {
                                 "id": "gemini-weekly",
@@ -296,6 +303,7 @@ def test_statusline_refresh_usage_writes_schema_version_cache(
     assert isinstance(cache_data["fetched_at"], float)
     assert cache_data["buckets"]["gemini-5h"]["remaining_fraction"] == pytest.approx(0.72)
     assert cache_data["buckets"]["gemini-5h"]["reset_time"] == "2026-12-10T23:00:00Z"
+    assert cache_data["buckets"]["gemini-5h"]["reset_in_seconds"] == 4694
     assert cache_data["buckets"]["3p-5h"]["remaining_fraction"] == pytest.approx(0.55)
 
 
@@ -330,28 +338,44 @@ def test_statusline_width_tiers_and_ascii_mode(
         "workspace": {"current_dir": str(repo)},
     }
 
-    wide = statusline.render_statusline(payload, terminal_width=100)
-    assert wide == "Claude Sonnet 4 develop | CTX [███░░░░░] 40% (80k/200k) | 5h 80% · 7d 60%"
+    wide = statusline.render_statusline(payload, terminal_width=110)
+    assert (
+        wide
+        == "Claude Sonnet 4 · develop · ctx ━━━───── 40% (80k/200k)"
+        "  5h ━━━━━━── 80% · 7d 60% · ○ narrator off"
+    )
 
     medium = statusline.render_statusline(payload, terminal_width=80)
-    assert medium == "Claude Sonnet 4 | CTX 40% | 5h 80% · 7d 60%"
+    assert medium == "Claude Sonnet 4 · ctx ━━━───── 40%  5h 80% · 7d 60% · ○ narrator off"
 
     narrow = statusline.render_statusline(payload, terminal_width=50)
-    assert narrow == "CTX 40% | 5h 80% 7d 60%"
+    assert narrow == "ctx 40% · 5h 80% · 7d 60%"
 
+    # BETTER_AGY_ASCII=1 replaces glyphs only while keeping TrueColor ANSI unless NO_COLOR is set
+    monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.setenv("BETTER_AGY_ASCII", "1")
-    wide_ascii = statusline.render_statusline(payload, terminal_width=100)
-    assert wide_ascii == "Claude Sonnet 4 develop | CTX [###-----] 40% (80k/200k) | 5h 80% * 7d 60%"
+    wide_ascii_colored = statusline.render_statusline(
+        payload, terminal_width=110, narrator_enabled=True
+    )
+    assert "\x1b[38;2;" in wide_ascii_colored
+    wide_ascii = _strip_ansi(wide_ascii_colored)
+    assert (
+        wide_ascii
+        == "Claude Sonnet 4 | develop | ctx ===----- 40% (80k/200k)"
+        "  5h ======-- 80% | 7d 60% | narrator:on"
+    )
+    assert "━" not in wide_ascii and "─" not in wide_ascii and "·" not in wide_ascii
 
-    # Exact 8-char context bars at 0% and 100% in both Unicode and ASCII modes
+    # Exact 8-char context rails at 0% and 100% in both ASCII and Unicode modes
+    monkeypatch.setenv("NO_COLOR", "1")
     zero_payload = {**payload, "context_window": {"context_window_size": 200000, "used_percentage": 0.0}}
     full_payload = {**payload, "context_window": {"context_window_size": 200000, "used_percentage": 100.0}}
-    assert "CTX [--------] 0%" in statusline.render_statusline(zero_payload, terminal_width=100)
-    assert "CTX [########] 100%!" in statusline.render_statusline(full_payload, terminal_width=100)
+    assert "ctx -------- 0%" in statusline.render_statusline(zero_payload, terminal_width=110)
+    assert "ctx ======== 100%!" in statusline.render_statusline(full_payload, terminal_width=110)
 
     monkeypatch.delenv("BETTER_AGY_ASCII", raising=False)
-    assert "CTX [░░░░░░░░] 0%" in statusline.render_statusline(zero_payload, terminal_width=100)
-    assert "CTX [████████] 100%!" in statusline.render_statusline(full_payload, terminal_width=100)
+    assert "ctx ──────── 0%" in statusline.render_statusline(zero_payload, terminal_width=110)
+    assert "ctx ━━━━━━━━ 100%!" in statusline.render_statusline(full_payload, terminal_width=110)
 
 
 def test_statusline_narrow_truncation_preserves_reset_and_marker(
@@ -374,17 +398,19 @@ def test_statusline_narrow_truncation_preserves_reset_and_marker(
         },
     }
 
-    # Narrow enough to force truncation of the <70 suffix ("CTX 88%! | 5h 18% 7d 31%" is 24 chars)
-    out = statusline.render_statusline(payload, terminal_width=18)
+    # Defensive cap max(20, terminal_width - 2): terminal_width=22 -> cap 20 ("ctx 88%! · 5h 18% · 7d 31%" is 26 chars)
+    out = statusline.render_statusline(payload, terminal_width=22)
     stripped = _strip_ansi(out)
-    assert len(stripped) <= 18
+    assert len(stripped) <= 20
     assert out.endswith("\x1b[0m")
+    assert "\x1b" not in stripped
     assert "88%!" in stripped
 
-    # Also verify terminal_width=32 keeps <=32 stripped and retains "!"
+    # Also verify terminal_width=32 keeps <=30 stripped and retains "!" + reset
     out32 = statusline.render_statusline(payload, terminal_width=32)
     stripped32 = _strip_ansi(out32)
-    assert len(stripped32) <= 32
+    assert len(stripped32) <= 30
+    assert out32.endswith("\x1b[0m")
     assert "88%!" in stripped32
 
 
@@ -413,7 +439,7 @@ def test_statusline_debug_stdin_writes_file_not_stdout(
     assert rc == 0
     lines = out.strip().splitlines()
     assert len(lines) == 1
-    assert "Gemini 2.5 Pro | CTX 25% | 5h 90% · 7d 80%" == lines[0]
+    assert "Gemini 2.5 Pro · ctx ━━────── 25%  5h 90% · 7d 80% · ○ narrator off" == lines[0]
 
     dump_file = tmp_path / "last_statusline_stdin.json"
     assert dump_file.is_file()
@@ -754,11 +780,11 @@ def test_statusline_null_usage_buckets_nan_tokens_and_guards(
             "gemini-weekly": {"remaining_fraction": inf},
         },
     }
-    rendered = statusline.render_statusline(
-        nan_payload, ascii_only=True, terminal_width=100
+    rendered = _strip_ansi(
+        statusline.render_statusline(nan_payload, ascii_only=True, terminal_width=110)
     )
     assert "0%" in rendered
-    assert "5h -- * 7d --" in rendered
+    assert "5h -------- -- | 7d --" in rendered
 
     # _resolve_terminal_width ignores bool True
     assert statusline._resolve_terminal_width({"terminal_width": 95}, True) == 95  # type: ignore[arg-type]
@@ -848,6 +874,90 @@ def test_build_statusline_command_windows_8_3_short_path_and_errors(
             r"C:\Missing Dir\python.exe",
             Path(r"C:\better-agy\scripts\statusline.py"),
         )
+
+
+def test_statusline_5h_countdown_thresholds_and_live_narrator_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    import statusline
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("BETTER_AGY_ASCII", raising=False)
+
+    # 1) Direct reset_in_seconds -> ↻ 1h 18m (4694s) & ↻ 45m (2700s), plus 5h thresholds
+    p_warn = {
+        "model": {"display_name": "Gemini 4 Hydrogen (High)"},
+        "context_window": {"context_window_size": 100000, "used_percentage": 20.0},
+        "quota": {
+            "gemini-5h": {"remaining_fraction": 0.16, "reset_in_seconds": 4694},
+            "gemini-weekly": {"remaining_fraction": 0.36},
+        },
+    }
+    warn_colored = statusline.render_statusline(p_warn, terminal_width=110, narrator_enabled=True)
+    assert "\x1b[38;2;245;158;11m" in warn_colored  # 16% is 15-40% warning
+    assert "\x1b[38;2;45;212;191m" in warn_colored   # narrator on + ctx 20%
+    warn_plain = _strip_ansi(warn_colored)
+    assert "5h ━─────── 16% ↻ 1h 18m · 7d 36% · ● narrator on" in warn_plain
+
+    p_45m = {
+        "model": {"display_name": "Gemini 4 Hydrogen"},
+        "context_window": {"context_window_size": 100000, "used_percentage": 20.0},
+        "quota": {
+            "gemini-5h": {"remaining_fraction": 0.14, "reset_in_seconds": 2700},
+            "gemini-weekly": {"remaining_fraction": 0.50},
+        },
+    }
+    crit_colored = statusline.render_statusline(p_45m, terminal_width=90, narrator_enabled=False)
+    assert "\x1b[38;2;251;113;133m" in crit_colored  # 14% < 15% critical
+    crit_plain = _strip_ansi(crit_colored)
+    assert "5h 14%! ↻ 45m · 7d 50% · ○ narrator off" in crit_plain
+
+    # ASCII countdown uses "R "
+    monkeypatch.setenv("BETTER_AGY_ASCII", "1")
+    ascii_out = _strip_ansi(statusline.render_statusline(p_warn, terminal_width=100))
+    assert "5h 16% R 1h 18m | 7d 36% | narrator:off" in ascii_out
+    monkeypatch.delenv("BETTER_AGY_ASCII", raising=False)
+
+    # 2) Fallback to reset_time ISO-8601 UTC vs `now`; omit if missing or delta <= 0
+    monkeypatch.setenv("NO_COLOR", "1")
+    p_iso = {
+        "model": "Gemini 2.5 Pro",
+        "context_window": {"context_window_size": 100000, "used_percentage": 10.0},
+        "quota": {
+            "gemini-5h": {"remaining_fraction": 0.50, "reset_time": "2026-12-11T01:49:30Z"},
+            "gemini-weekly": {"remaining_fraction": 0.80},
+        },
+    }
+    # 2026-12-11T01:49:30Z minus 4694s -> 1h 18m remaining
+    from datetime import datetime, timezone
+
+    now_ts = datetime(2026, 12, 11, 1, 49, 30, tzinfo=timezone.utc).timestamp() - 4694
+    iso_out = statusline.render_statusline(p_iso, now=now_ts, terminal_width=100)
+    assert "5h 50% ↻ 1h 18m · 7d 80%" in iso_out
+
+    # Past reset_time -> delta <= 0 -> omit countdown
+    past_out = statusline.render_statusline(p_iso, now=now_ts + 5000.0, terminal_width=100)
+    assert "↻" not in past_out
+    assert "5h 50% · 7d 80%" in past_out
+
+    # 3) Adapter main() reads live narrator_state.json from data dir
+    p_main = {**p_warn, "terminal_width": 120}
+    monkeypatch.setenv("BETTER_AGY_DATA_DIR", str(tmp_path))
+    (tmp_path / "narrator_state.json").write_text(
+        json.dumps({"schema_version": 1, "enabled": True}), encoding="utf-8"
+    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(p_main)))
+    assert statusline.main([]) == 0
+    out_on = capsys.readouterr().out
+    assert "● narrator on" in out_on
+
+    (tmp_path / "narrator_state.json").write_text(
+        json.dumps({"schema_version": 1, "enabled": False}), encoding="utf-8"
+    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(p_main)))
+    assert statusline.main([]) == 0
+    out_off = capsys.readouterr().out
+    assert "○ narrator off" in out_off
 
 
 

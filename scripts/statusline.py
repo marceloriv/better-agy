@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -28,9 +29,15 @@ from common import (  # noqa: E402
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _MODEL_SUFFIX_RE = re.compile(r"\s+\((?:High|Medium|Low|XHigh|Max)\)$", re.IGNORECASE)
 
-_GREEN = "\x1b[32m"
-_YELLOW = "\x1b[33m"
-_RED = "\x1b[31m"
+_BOLD_PRIMARY = "\x1b[1;38;2;229;231;235m"
+_MUTED = "\x1b[38;2;156;163;175m"
+_RAIL_EMPTY = "\x1b[38;2;107;114;128m"
+_NORMAL = "\x1b[38;2;45;212;191m"
+_WARN = "\x1b[38;2;245;158;11m"
+_CRIT = "\x1b[38;2;251;113;133m"
+_BOLD_NORMAL = "\x1b[1m\x1b[38;2;45;212;191m"
+_BOLD_WARN = "\x1b[1m\x1b[38;2;245;158;11m"
+_BOLD_CRIT = "\x1b[1m\x1b[38;2;251;113;133m"
 _RESET = "\x1b[0m"
 
 _USAGE_CACHE_TTL = 300.0
@@ -58,6 +65,39 @@ def _format_tokens(count: int) -> str:
     if count >= 1_000:
         return f"{round(count / 1_000)}k"
     return str(count)
+
+
+def _paint(text: str, ansi: str, use_color: bool) -> str:
+    return f"{ansi}{text}{_RESET}" if use_color else text
+
+
+def _truncate_ansi(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    out: list[str] = []
+    vis = 0
+    pos = 0
+    has_ansi = False
+    for match in _ANSI_RE.finditer(text):
+        chunk = text[pos : match.start()]
+        if chunk:
+            take = min(len(chunk), limit - vis)
+            if take > 0:
+                out.append(chunk[:take])
+                vis += take
+        if vis >= limit:
+            break
+        out.append(match.group(0))
+        has_ansi = True
+        pos = match.end()
+    else:
+        tail = text[pos:]
+        if tail and vis < limit:
+            out.append(tail[: limit - vis])
+    result = "".join(out)
+    if has_ansi and not result.endswith(_RESET):
+        result = f"{result}{_RESET}"
+    return result
 
 
 def _visible_len(text: str) -> int:
@@ -172,12 +212,43 @@ def _bucket_remaining_pct(buckets: dict[str, Any], key: str) -> int | None:
     return None
 
 
-def select_quota_buckets(
+def _extract_reset_seconds(entry: Any, now: float) -> int | None:
+    if not isinstance(entry, dict) or entry.get("disabled") is True:
+        return None
+    raw_sec = entry.get("reset_in_seconds")
+    if _is_number(raw_sec):
+        secs = int(raw_sec)
+        return secs if secs > 0 else None
+    raw_time = entry.get("reset_time")
+    if isinstance(raw_time, str) and raw_time.strip():
+        try:
+            dt = datetime.fromisoformat(raw_time.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        secs = max(0, int(dt.timestamp() - now))
+        return secs if secs > 0 else None
+    return None
+
+
+def _format_countdown(seconds: int | None) -> str | None:
+    if seconds is None or seconds <= 0:
+        return None
+    hours, rem = divmod(seconds, 3600)
+    mins = rem // 60
+    if hours > 0:
+        return f"{hours}h {mins}m"
+    if mins > 0:
+        return f"{mins}m"
+    return f"{seconds}s"
+
+
+def _resolve_quota_details(
     payload: dict[str, Any],
     cached_usage: dict[str, Any] | None,
     now: float,
-) -> tuple[int | None, int | None, bool]:
-    """Select 5h/weekly remaining percentages and staleness for active model."""
+) -> tuple[int | None, int | None, bool, int | None]:
     model = payload.get("model")
     use_gemini = model is None or format_short_model(model).lower().startswith("gemini")
     key_5h, key_7d = (
@@ -195,13 +266,24 @@ def select_quota_buckets(
             now - float(fetched_at) > _USAGE_CACHE_TTL
         )
     else:
-        return (None, None, False)
+        return (None, None, False, None)
 
     return (
         _bucket_remaining_pct(buckets, key_5h),
         _bucket_remaining_pct(buckets, key_7d),
         is_stale,
+        _extract_reset_seconds(buckets.get(key_5h), now),
     )
+
+
+def select_quota_buckets(
+    payload: dict[str, Any],
+    cached_usage: dict[str, Any] | None,
+    now: float,
+) -> tuple[int | None, int | None, bool]:
+    """Select 5h/weekly remaining percentages and staleness for active model."""
+    q5, q7, is_stale, _ = _resolve_quota_details(payload, cached_usage, now)
+    return (q5, q7, is_stale)
 
 
 def _resolve_terminal_width(
@@ -238,21 +320,38 @@ def _resolve_workspace_dir(payload: dict[str, Any]) -> Path | None:
     return None
 
 
-def _format_bar(pct: float, ascii_only: bool) -> str:
+def _ctx_threshold_colors(pct: float) -> tuple[str, str, bool]:
+    if pct > 85.0:
+        return (_CRIT, _BOLD_CRIT, True)
+    if pct >= 60.0:
+        return (_WARN, _BOLD_WARN, False)
+    return (_NORMAL, _BOLD_NORMAL, False)
+
+
+def _q5_threshold_colors(q5: int | None) -> tuple[str, str, bool]:
+    if q5 is None:
+        return (_MUTED, _MUTED, False)
+    if q5 < 15:
+        return (_CRIT, _BOLD_CRIT, True)
+    if q5 <= 40:
+        return (_WARN, _BOLD_WARN, False)
+    return (_NORMAL, _BOLD_NORMAL, False)
+
+
+def _format_bar(
+    pct: float,
+    ascii_only: bool,
+    fill_color: str = _NORMAL,
+    use_color: bool = False,
+) -> str:
     clamped = max(0.0, min(100.0, pct))
     filled = round((clamped / 100.0) * _BAR_WIDTH)
-    fill_ch = "#" if ascii_only else "█"
-    empty_ch = "-" if ascii_only else "░"
-    return f"{fill_ch * filled}{empty_ch * (_BAR_WIDTH - filled)}"
-
-
-def _format_pct_token(pct: float, use_color: bool) -> str:
-    marker = "!" if pct > 85.0 else ""
-    pct_plain = f"{round(pct)}%{marker}"
-    if not use_color:
-        return pct_plain
-    color = _RED if pct > 85.0 else (_YELLOW if pct >= 60.0 else _GREEN)
-    return f"{color}{pct_plain}{_RESET}"
+    empty = _BAR_WIDTH - filled
+    fill_ch = "=" if ascii_only else "━"
+    empty_ch = "-" if ascii_only else "─"
+    filled_s = _paint(fill_ch * filled, fill_color, use_color) if filled else ""
+    empty_s = _paint(empty_ch * empty, _RAIL_EMPTY, use_color) if empty else ""
+    return f"{filled_s}{empty_s}"
 
 
 def render_statusline(
@@ -261,47 +360,85 @@ def render_statusline(
     now: float | None = None,
     ascii_only: bool = False,
     terminal_width: int | None = None,
+    narrator_enabled: bool = False,
 ) -> str:
-    """Render an adaptive statusline for the given payload and terminal width."""
+    """Render an adaptive TrueColor statusline for the given payload and terminal width."""
     current_time = time.time() if now is None else now
     use_ascii = ascii_only or os.environ.get("BETTER_AGY_ASCII", "").strip().lower() in {
         "1",
         "true",
         "yes",
     }
-    use_color = (not use_ascii) and (not bool(os.environ.get("NO_COLOR", "")))
+    use_color = not bool(os.environ.get("NO_COLOR", ""))
     width = _resolve_terminal_width(payload, terminal_width)
 
     model = format_short_model(payload.get("model"))
     branch = resolve_git_branch(_resolve_workspace_dir(payload))
     pct, used_s, max_s = extract_context_metrics(payload)
-    q5, q7, is_stale = select_quota_buckets(payload, cached_usage, current_time)
+    q5, q7, is_stale, reset_5h_secs = _resolve_quota_details(
+        payload, cached_usage, current_time
+    )
 
-    pct_str = _format_pct_token(pct, use_color)
-    q5_s = f"{q5}%" if q5 is not None else "--"
-    q7_s = f"{q7}%" if q7 is not None else "--"
-    stale_s = "~" if is_stale else ""
-    sep = "*" if use_ascii else "·"
+    sep = f" {_paint('|' if use_ascii else '·', _MUTED, use_color)} "
+    model_s = _paint(model, _BOLD_PRIMARY, use_color)
+    branch_s = _paint(branch, _MUTED, use_color) if branch else ""
 
-    if width >= 100:
-        bar = _format_bar(pct, use_ascii)
-        head = f"{model} {branch}" if branch else model
-        line = (
-            f"{head} | CTX [{bar}] {pct_str} ({used_s}/{max_s})"
-            f" | 5h {q5_s} {sep} 7d {q7_s}{stale_s}"
-        )
-    elif width >= 70:
-        line = f"{model} | CTX {pct_str} | 5h {q5_s} {sep} 7d {q7_s}{stale_s}"
+    ctx_rail_c, ctx_pct_c, ctx_crit = _ctx_threshold_colors(pct)
+    ctx_label = _paint("ctx", _MUTED, use_color)
+    ctx_bar = _format_bar(pct, use_ascii, fill_color=ctx_rail_c, use_color=use_color)
+    ctx_pct_s = _paint(f"{round(pct)}%{'!' if ctx_crit else ''}", ctx_pct_c, use_color)
+    tokens_s = _paint(f"({used_s}/{max_s})", _MUTED, use_color)
+
+    q5_rail_c, q5_pct_c, q5_crit = _q5_threshold_colors(q5)
+    q5_label = _paint("5h", _MUTED, use_color)
+    q5_bar = _format_bar(
+        float(q5) if q5 is not None else 0.0,
+        use_ascii,
+        fill_color=q5_rail_c,
+        use_color=use_color,
+    )
+    q5_val = f"{q5}%{'!' if q5_crit else ''}" if q5 is not None else "--"
+    q5_pct_s = _paint(q5_val, q5_pct_c, use_color)
+
+    countdown = _format_countdown(reset_5h_secs)
+    reset_s = (
+        f" {_paint(('R ' if use_ascii else '↻ ') + countdown, _MUTED, use_color)}"
+        if countdown
+        else ""
+    )
+
+    q7_label = _paint("7d", _MUTED, use_color)
+    q7_val = (
+        _paint(f"{q7}%", _BOLD_PRIMARY, use_color)
+        if q7 is not None
+        else _paint("--", _MUTED, use_color)
+    )
+    stale_s = _paint("~", _MUTED, use_color) if is_stale else ""
+    q7_part = f"{q7_label} {q7_val}{stale_s}"
+
+    if narrator_enabled:
+        narrator_s = _paint("narrator:on" if use_ascii else "● narrator on", _NORMAL, use_color)
     else:
-        line = f"CTX {pct_str} | 5h {q5_s} 7d {q7_s}{stale_s}"
+        narrator_s = _paint("narrator:off" if use_ascii else "○ narrator off", _MUTED, use_color)
 
-    if _visible_len(line) > width:
-        prefix = f"CTX {pct_str}"
-        suffix = f" | 5h {q5_s} 7d {q7_s}{stale_s}"
-        remaining = max(0, width - _visible_len(prefix))
-        line = f"{prefix}{suffix[:remaining]}"
-        if "\x1b[" in line and not line.endswith(_RESET):
-            line = f"{line}{_RESET}"
+    if width >= 110:
+        left_parts = [model_s]
+        if branch_s:
+            left_parts.append(branch_s)
+        left_parts.append(f"{ctx_label} {ctx_bar} {ctx_pct_s} {tokens_s}")
+        left = sep.join(left_parts)
+        right = sep.join([f"{q5_label} {q5_bar} {q5_pct_s}{reset_s}", q7_part, narrator_s])
+        line = f"{left}  {right}"
+    elif width >= 80:
+        left = f"{model_s}{sep}{ctx_label} {ctx_bar} {ctx_pct_s}"
+        right = sep.join([f"{q5_label} {q5_pct_s}{reset_s}", q7_part, narrator_s])
+        line = f"{left}  {right}"
+    else:
+        line = sep.join([f"{ctx_label} {ctx_pct_s}", f"{q5_label} {q5_pct_s}", q7_part])
+
+    cap = max(20, width - 2)
+    if _visible_len(line) > cap:
+        line = _truncate_ansi(line, cap)
 
     return line
 
@@ -336,6 +473,8 @@ def _extract_usage_buckets(parsed: Any) -> dict[str, dict[str, Any]] | None:
                 entry: dict[str, Any] = {"remaining_fraction": float(frac)}
                 if isinstance(bucket.get("reset_time"), str):
                     entry["reset_time"] = bucket["reset_time"]
+                if _is_number(bucket.get("reset_in_seconds")):
+                    entry["reset_in_seconds"] = int(bucket["reset_in_seconds"])
                 buckets[bucket_id] = entry
     return buckets
 
@@ -438,10 +577,17 @@ def main(argv: list[str] | None = None) -> int:
 
         cached = read_json_safe(data_dir / "usage_cache.json")
         cached_usage = cached if isinstance(cached, dict) else None
+        narrator_state = read_json_safe(data_dir / "narrator_state.json")
+        narrator_enabled = isinstance(narrator_state, dict) and narrator_state.get("enabled") is True
         now = time.time()
         _maybe_trigger_refresh(payload, cached_usage, data_dir, now)
 
-        line = render_statusline(payload, cached_usage=cached_usage, now=now)
+        line = render_statusline(
+            payload,
+            cached_usage=cached_usage,
+            now=now,
+            narrator_enabled=narrator_enabled,
+        )
         sys.stdout.write(f"{line}\n")
         return 0
     except Exception:
