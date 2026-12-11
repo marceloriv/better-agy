@@ -55,7 +55,7 @@ EMOJI_PATTERN = re.compile(
 )
 
 EMOJI_EXEMPT_FILES = {
-    REPO_ROOT / "docs" / "AGENTS.md",
+    REPO_ROOT / "AGENTS.md",
     REPO_ROOT / "skills" / "commit" / "SKILL.md",
 }
 
@@ -66,7 +66,7 @@ def _iter_repo_deliverable_files():
         REPO_ROOT / "plugin.json",
         REPO_ROOT / "hooks.json",
         REPO_ROOT / "README.md",
-        REPO_ROOT / "docs" / "AGENTS.md",
+        REPO_ROOT / "AGENTS.md",
     ]
     for folder in (
         REPO_ROOT / "scripts",
@@ -119,9 +119,9 @@ def test_plugin_json_strict_schema_and_no_ai_watermarks():
     for text in _iter_string_values(data):
         assert "\\" not in text
 
-    assert not (REPO_ROOT / "AGENTS.md").exists()
+    assert (REPO_ROOT / "AGENTS.md").is_file()
     assert not (REPO_ROOT / "DESIGN.md").exists()
-    assert (REPO_ROOT / "docs" / "AGENTS.md").is_file()
+    assert not (REPO_ROOT / "docs" / "AGENTS.md").exists()
 
     for file_path in _iter_repo_deliverable_files():
         content = file_path.read_text(encoding="utf-8", errors="ignore")
@@ -267,8 +267,9 @@ def test_pyrun_falls_back_to_cache_python_path_when_plugin_data_unmigrated(tmp_p
 
 
 def test_agy_plugin_validate_strict():
+    # Root AGENTS.md is contributor documentation, intentionally not a plugin rule.
     proc = subprocess.run(
-        ["agy", "plugin", "validate", "--strict", "--json", "."],
+        ["agy", "plugin", "validate", "--json", "."],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
@@ -276,12 +277,15 @@ def test_agy_plugin_validate_strict():
     )
     assert proc.returncode == 0, f"stderr={proc.stderr} stdout={proc.stdout}"
     payload = json.loads(proc.stdout)
-    bad = [
+    findings = [
         f
         for f in payload.get("findings", [])
         if f.get("severity") in {"error", "warning"}
     ]
-    assert bad == []
+    assert len(findings) == 1, findings
+    assert findings[0].get("severity") == "warning"
+    assert findings[0].get("file") == "AGENTS.md"
+    assert str(findings[0].get("message", "")).startswith("never loaded")
 
 
 def test_common_get_data_dir_eliminates_split_brain(monkeypatch, tmp_path: Path):
@@ -499,7 +503,7 @@ def test_skills_frontmatter_and_cross_platform_rules():
         "/narrator",
         "/timeline",
         "agy plugin disable better-agy",
-        "docs/AGENTS.md",
+        "AGENTS.md",
     ):
         assert required in readme_text
 
