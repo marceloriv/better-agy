@@ -38,3 +38,4 @@ Never use bare script paths, backslashes, or plugin-root environment variable te
 - **Isolated `--git-dir`:** Snapshots live in a bare git store inside `PLUGIN_DATA` (or OS cache fallback under `timeline/<repo_hash>/`). The project's own `.git` history, staging index, and branches are never touched.
 - **Excluded and preserved files:** `.gitignore` entries, secrets (`.env*`, `*.pem`, `*.key`), and symlinks are never captured and remain untouched during restore.
 - **Reversible restores:** Every `restore --apply` automatically records a `pre-restore-backup` snapshot linked via `parent_id`, allowing you to branch forward or revert a restore.
+- **Size cap:** Hook snapshots skip workspaces with more than 5,000 files or 50 MB in total; if `list` shows nothing, check `timeline.log` in the plugin data directory.

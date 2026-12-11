@@ -92,6 +92,7 @@ Captures automatic workspace snapshots on `PreToolUse`, `PostToolUse`, and `Stop
 
 - **Zero `.git` pollution:** Never modifies the project's `.git` directory, index, or branches.
 - **Safety filters:** Excludes `.git/`, `.gitignore` matches, secrets (`.env*`, `*.pem`, `*.key`), external symlinks, and files larger than 5 MB.
+- **Size cap:** Hook snapshots skip workspaces with more than 5,000 files or 50 MB in total. The skip is logged once to `timeline.log` and rechecked every 10 minutes.
 - **Retention:** Anchors snapshot `#0` before the first mutation and keeps up to 50 snapshots per session for 14 days by default.
 - **Safe restore flow:** `restore --apply` captures a `pre-restore-backup` snapshot first so restores remain reversible.
 

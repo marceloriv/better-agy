@@ -474,13 +474,14 @@ def refresh_usage_cache(data_dir: Path | None = None) -> int:
     lock_path = target_dir / "usage_refresh.lock"
 
     try:
+        # agy usage --json takes 7-12 s; stay below _USAGE_LOCK_TTL so a running refresh keeps its lock.
         proc = subprocess.run(
             ["agy", "usage", "--json"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=5,
+            timeout=25,
             check=False,
         )
         parsed = json.loads(proc.stdout) if proc.returncode == 0 else None

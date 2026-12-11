@@ -265,25 +265,33 @@ def test_timeline_captures_file_deletions_and_ignores_external_symlinks(
 
     # Always verify external symlink / traversal rejection in filter_snapshot_paths even if OS blocks os.symlink.
     if not symlink_created:
-        (repo / "sim_link.txt").write_text("placeholder\n", encoding="utf-8")
+        # Links hide in directory components: a linked file itself fails the lstat S_ISREG check.
         orig_is_symlink = Path.is_symlink
         orig_resolve = Path.resolve
 
         def fake_is_symlink(self: Path) -> bool:
-            if self.name == "sim_link.txt":
+            if self.name == "sim_link_dir":
                 return True
             return orig_is_symlink(self)
 
         def fake_resolve(self: Path, strict: bool = False) -> Path:
-            if self.name == "sim_escape.txt":
-                return outside.resolve()
+            if self.name == "sim_escape_dir":
+                return tmp_path.resolve()
             return orig_resolve(self, strict=strict)
 
-        (repo / "sim_escape.txt").write_text("escape\n", encoding="utf-8")
+        for dir_name in ("sim_link_dir", "sim_escape_dir"):
+            (repo / dir_name).mkdir()
+            (repo / dir_name / "f.txt").write_text("x\n", encoding="utf-8")
         monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
         monkeypatch.setattr(Path, "resolve", fake_resolve)
         filtered = timeline_hook.filter_snapshot_paths(
-            ["a.txt", "sim_link.txt", "sim_escape.txt", "../outside.txt", ".git/config"],
+            [
+                "a.txt",
+                "sim_link_dir/f.txt",
+                "sim_escape_dir/f.txt",
+                "../outside.txt",
+                ".git/config",
+            ],
             repo,
         )
         assert filtered == ["a.txt"]
@@ -1049,3 +1057,169 @@ def test_prune_skips_gc_when_ref_sync_fails(
     assert res["pruned_entries"] == 1
     assert any(a[:1] == ["update-ref"] for a in calls)
     assert not any(a[:1] == ["gc"] for a in calls)
+
+
+def test_filter_resolves_each_directory_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo = tmp_path / "many_proj"
+    (repo / "a" / "b").mkdir(parents=True)
+    names = []
+    for i in range(50):
+        (repo / "a" / "b" / f"f{i:02d}.txt").write_text("x\n", encoding="utf-8")
+        names.append(f"a/b/f{i:02d}.txt")
+
+    calls = 0
+    orig_resolve = Path.resolve
+
+    def counting_resolve(self: Path, strict: bool = False) -> Path:
+        nonlocal calls
+        calls += 1
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", counting_resolve)
+    assert timeline_hook.filter_snapshot_paths(names, repo) == names
+    # Per-file resolve made 5,000-file workspaces miss the 10 s hook timeout.
+    assert calls <= 3
+
+
+@pytest.mark.skipif(os.name != "nt", reason="directory junctions are Windows-only")
+def test_filter_rejects_files_under_junction_to_outside(tmp_path: Path):
+    repo = tmp_path / "jn_proj"
+    repo.mkdir()
+    (repo / "ok.txt").write_text("ok\n", encoding="utf-8")
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (outside / "leak.txt").write_text("leak\n", encoding="utf-8")
+    # Junctions need no privilege; the target stays inside tmp_path, so any cleanup
+    # that follows the junction stays in the sandbox.
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(repo / "jn"), str(outside)],
+        check=True,
+        capture_output=True,
+    )
+    assert timeline_hook.filter_snapshot_paths(["ok.txt", "jn/leak.txt"], repo) == ["ok.txt"]
+
+
+def test_capture_snapshots_paths_longer_than_max_path(
+    tmp_path: Path, isolated_data_dir: Path
+):
+    repo = tmp_path / "long_proj"
+    # over 260 chars: Git for Windows needs core.longpaths
+    deep = repo.joinpath(*["d" * 50] * 5)
+    try:
+        deep.mkdir(parents=True)
+        (deep / "long.txt").write_text("x\n", encoding="utf-8")
+    except OSError:
+        pytest.skip("OS long path support is disabled")
+
+    snap = timeline_hook.capture_snapshot(
+        repo, isolated_data_dir, session_id="sess-long-01", event="PreToolUse"
+    )
+    assert snap is not None
+    paths = timeline_hook.get_timeline_paths(isolated_data_dir, repo, "sess-long-01")
+    rel = (deep / "long.txt").relative_to(repo).as_posix()
+    assert rel in _ls_tree_names(paths["git_dir"], snap["tree_sha"])
+
+
+def test_capture_tolerates_file_deleted_mid_capture(
+    tmp_path: Path, isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo = tmp_path / "race_proj"
+    repo.mkdir()
+    (repo / "keep.txt").write_text("k\n", encoding="utf-8")
+    (repo / "gone.txt").write_text("g\n", encoding="utf-8")
+
+    real_filter = timeline_hook.filter_snapshot_paths
+
+    def filter_then_delete(*args: Any, **kwargs: Any) -> list[str]:
+        result = real_filter(*args, **kwargs)
+        # the agent deletes it between listing and update-index
+        (repo / "gone.txt").unlink()
+        return result
+
+    monkeypatch.setattr(timeline_hook, "filter_snapshot_paths", filter_then_delete)
+    snap = timeline_hook.capture_snapshot(
+        repo, isolated_data_dir, session_id="sess-race-01", event="PreToolUse"
+    )
+    assert snap is not None
+    paths = timeline_hook.get_timeline_paths(isolated_data_dir, repo, "sess-race-01")
+    assert _ls_tree_names(paths["git_dir"], snap["tree_sha"]) == {"keep.txt"}
+
+
+def test_capture_recovers_from_stale_index_lock(
+    tmp_path: Path, isolated_data_dir: Path
+):
+    repo = tmp_path / "lock_proj"
+    repo.mkdir()
+    (repo / "a.txt").write_text("a\n", encoding="utf-8")
+    paths = timeline_hook.get_timeline_paths(isolated_data_dir, repo, "sess-stale-01")
+    paths["base_dir"].mkdir(parents=True)
+    # left behind by a git killed on our subprocess timeout
+    Path(f"{paths['index_file']}.lock").write_bytes(b"")
+
+    snap = timeline_hook.capture_snapshot(
+        repo, isolated_data_dir, session_id="sess-stale-01", event="PreToolUse"
+    )
+    assert snap is not None
+    assert "a.txt" in _ls_tree_names(paths["git_dir"], snap["tree_sha"])
+
+
+def test_capture_skips_too_large_workspace_and_logs_once(
+    tmp_path: Path, isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # State transition: over cap (logged once) -> recheck window -> under cap -> byte cap.
+    repo = tmp_path / "big_proj"
+    repo.mkdir()
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (repo / name).write_text("x\n", encoding="utf-8")
+    monkeypatch.setattr(timeline_hook, "MAX_SNAPSHOT_FILES", 2)
+    sid = "sess-big-000001"
+    payload = {
+        "hookEventName": "PostToolUse",
+        "conversationId": sid,
+        "workspacePaths": [str(repo)],
+        "toolCall": {"name": "write_file", "args": {}},
+    }
+    paths = timeline_hook.get_timeline_paths(isolated_data_dir, repo, sid)
+    log = isolated_data_dir / "timeline.log"
+
+    assert timeline_hook.handle_hook_event(payload, data_dir=isolated_data_dir) == {}
+    assert not paths["jsonl_file"].exists()
+    assert paths["too_large_file"].is_file()
+    assert log.read_text(encoding="utf-8").count(" skipped ") == 1
+
+    # Inside the recheck window the hook skips without listing the workspace again.
+    git_calls: list[list[str]] = []
+    real_run_git = timeline_hook._run_git
+
+    def spy(git_dir: Path, args: list[str], **kw: Any) -> Any:
+        git_calls.append(args)
+        return real_run_git(git_dir, args, **kw)
+
+    monkeypatch.setattr(timeline_hook, "_run_git", spy)
+    assert timeline_hook.handle_hook_event(payload, data_dir=isolated_data_dir) == {}
+    assert not any(args[0] == "ls-files" for args in git_calls)
+    assert log.read_text(encoding="utf-8").count(" skipped ") == 1
+
+    # Forced captures (pre-restore backup) ignore the caps.
+    assert (
+        timeline_hook.capture_snapshot(
+            repo, isolated_data_dir, session_id="sess-big-force", event="Stop", force=True
+        )
+        is not None
+    )
+
+    # After the window, a workspace back under the cap is captured again.
+    (repo / "c.txt").unlink()
+    os.utime(paths["too_large_file"], (0, 0))
+    assert timeline_hook.handle_hook_event(payload, data_dir=isolated_data_dir) == {}
+    assert len(_read_jsonl(paths["jsonl_file"])) == 1
+    assert not paths["too_large_file"].exists()
+
+    # The byte cap skips too and logs again: it is a new skip episode.
+    monkeypatch.setattr(timeline_hook, "MAX_SNAPSHOT_BYTES", 3)
+    (repo / "a.txt").write_text("changed\n", encoding="utf-8")
+    assert timeline_hook.handle_hook_event(payload, data_dir=isolated_data_dir) == {}
+    assert len(_read_jsonl(paths["jsonl_file"])) == 1
+    assert log.read_text(encoding="utf-8").count(" skipped ") == 2

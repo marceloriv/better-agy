@@ -543,3 +543,11 @@ def test_skills_frontmatter_and_cross_platform_rules():
             assert not EMOJI_PATTERN.search(content), (
                 f"Decorative emoji found in {deliverable}"
             )
+
+
+def test_agents_md_fits_agy_rule_limit():
+    # agy truncates workspace rules at 24,000 bytes; detail lives in docs/ (see AGENTS.md pointers).
+    size = (REPO_ROOT / "AGENTS.md").stat().st_size
+    assert size < 24_000, size
+    for doc in ("docs/compliance/SEGURIDAD.md", "docs/git-flow.md", "docs/calidad.md"):
+        assert (REPO_ROOT / doc).is_file(), doc
