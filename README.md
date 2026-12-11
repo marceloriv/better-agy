@@ -4,7 +4,7 @@ Plugin for Antigravity CLI providing an adaptive statusline, a Gitmoji Conventio
 
 ## Features
 
-- **Adaptive statusline (`scripts/statusline.py`):** Displays directory, active git branch, token usage bar, model, and quota/usage status across compact and wide terminal widths.
+- **Adaptive statusline (`scripts/statusline.py`):** Displays directory, active git branch, token usage bar, and quota/usage status across compact and wide terminal widths.
 - **Commit skill (`/commit`):** Enforces Conventional Commits v1.0.0 with mandatory Gitmoji prefixes, secret/artifact checks, dynamic scope discovery, and explicit staging/commit confirmations.
 - **Turn-end narrator (`/narrator`):** Opt-in (`off` by default) `Stop` hook that sanitizes the latest planner response to `<= 200` characters with a 3-second cooldown and speaks it via native OS TTS.
 - **Isolated timeline (`/timeline`):** Captures workspace snapshots on `PreToolUse`, `PostToolUse`, and `Stop` into an isolated `--git-dir` store inside `PLUGIN_DATA` (or OS cache) without touching project `.git` or secrets.
