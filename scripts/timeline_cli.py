@@ -24,13 +24,12 @@ from common import (  # noqa: E402
 from timeline_hook import (  # noqa: E402
     DEFAULT_RETENTION_DAYS,
     DEFAULT_RETENTION_KEEP,
-    _git_env,
     _has_symlink_component,
+    _list_snapshot_paths,
     _parse_timestamp,
     _read_jsonl_entries,
     _run_git,
     capture_snapshot,
-    filter_snapshot_paths,
     get_timeline_paths,
     prune_snapshots,
     resolve_repo_root,
@@ -103,25 +102,6 @@ def show_snapshot(
     return dict(entry)
 
 
-def _list_filtered_working_tree_paths(git_dir: Path, repo_root: Path) -> list[str]:
-    """List current working-tree files filtered by snapshot safety rules without writing to repo.git."""
-    with tempfile.TemporaryDirectory(prefix="better-agy-ls-") as tmpdir:
-        temp_idx = Path(tmpdir) / "empty-index"
-        ls_proc = _run_git(
-            git_dir,
-            ["ls-files", "--others", "--exclude-standard", "-z"],
-            work_tree=repo_root,
-            index_file=temp_idx,
-            cwd=repo_root,
-        )
-    raw_paths = [
-        chunk.decode("utf-8", errors="surrogateescape")
-        for chunk in ls_proc.stdout.split(b"\x00")
-        if chunk
-    ]
-    return filter_snapshot_paths(raw_paths, repo_root)
-
-
 def _ls_tree_paths(git_dir: Path, tree_sha: str) -> set[str]:
     proc = _run_git(git_dir, ["ls-tree", "-r", "--name-only", "-z", tree_sha])
     return {
@@ -158,66 +138,45 @@ def diff_snapshot(
         )
         return diff_proc.stdout.decode("utf-8", errors="replace")
 
-    filtered = _list_filtered_working_tree_paths(git_dir, repo_root)
+    filtered = _list_snapshot_paths(git_dir, repo_root)
     with tempfile.TemporaryDirectory(prefix="better-agy-diff-") as tmpdir:
         tmp_root = Path(tmpdir)
         temp_idx = tmp_root / "index"
         temp_obj = tmp_root / "objects"
         temp_obj.mkdir(parents=True, exist_ok=True)
 
-        env = _git_env(temp_idx)
-        env["GIT_OBJECT_DIRECTORY"] = str(temp_obj)
-        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(git_dir / "objects")
+        extra_env = {
+            "GIT_OBJECT_DIRECTORY": str(temp_obj),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(git_dir / "objects"),
+        }
 
         if filtered:
             nul_paths = b"\x00".join(p.encode("utf-8") for p in filtered) + b"\x00"
-            subprocess.run(
-                [
-                    "git",
-                    "--git-dir",
-                    str(git_dir),
-                    "--work-tree",
-                    str(repo_root),
-                    "update-index",
-                    "--add",
-                    "--replace",
-                    "-z",
-                    "--stdin",
-                ],
-                input=nul_paths,
-                cwd=str(repo_root),
-                env=env,
-                capture_output=True,
-                check=True,
-                timeout=5.0,
+            _run_git(
+                git_dir,
+                ["update-index", "--add", "--replace", "-z", "--stdin"],
+                work_tree=repo_root,
+                index_file=temp_idx,
+                input_bytes=nul_paths,
+                cwd=repo_root,
+                extra_env=extra_env,
             )
 
         wt_tree = (
-            subprocess.run(
-                ["git", "--git-dir", str(git_dir), "write-tree"],
-                env=env,
-                capture_output=True,
-                check=True,
-                timeout=5.0,
+            _run_git(
+                git_dir,
+                ["write-tree"],
+                index_file=temp_idx,
+                extra_env=extra_env,
             )
             .stdout.decode("utf-8", errors="replace")
             .strip()
         )
-        diff_proc = subprocess.run(
-            [
-                "git",
-                "--git-dir",
-                str(git_dir),
-                "diff-tree",
-                "-p",
-                "--no-renames",
-                base_tree,
-                wt_tree,
-            ],
-            env=env,
-            capture_output=True,
-            check=True,
-            timeout=5.0,
+        diff_proc = _run_git(
+            git_dir,
+            ["diff-tree", "-p", "--no-renames", base_tree, wt_tree],
+            index_file=temp_idx,
+            extra_env=extra_env,
         )
         return diff_proc.stdout.decode("utf-8", errors="replace")
 
@@ -252,7 +211,7 @@ def restore_snapshot(
     git_dir = paths["git_dir"]
 
     if not apply:
-        current_files = set(_list_filtered_working_tree_paths(git_dir, repo_root))
+        current_files = set(_list_snapshot_paths(git_dir, repo_root))
         target_files = _ls_tree_paths(git_dir, target_tree)
         deleted = sorted(current_files - target_files)
         return {
@@ -294,6 +253,7 @@ def restore_snapshot(
                 target_tree,
                 backup_tree,
             ],
+            timeout=None,
         )
         added_paths = [
             chunk.decode("utf-8", errors="surrogateescape")
@@ -334,12 +294,15 @@ def restore_snapshot(
         base_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".restore-idx-", dir=base_dir) as tmpdir:
             temp_idx = Path(tmpdir) / "index"
-            _run_git(git_dir, ["read-tree", target_tree], index_file=temp_idx)
+            _run_git(
+                git_dir, ["read-tree", target_tree], index_file=temp_idx, timeout=None
+            )
             _run_git(
                 git_dir,
                 ["checkout-index", "-a", "-f"],
                 work_tree=repo_root_resolved,
                 index_file=temp_idx,
+                timeout=None,
             )
             temp_idx.unlink(missing_ok=True)
 
@@ -354,16 +317,6 @@ def restore_snapshot(
         }
     finally:
         release_lock(lock_file)
-
-
-def prune_all(
-    repo_root: Path,
-    data_dir: Path,
-    days: int = DEFAULT_RETENTION_DAYS,
-    keep: int = DEFAULT_RETENTION_KEEP,
-) -> dict[str, Any]:
-    """Prune expired sessions and enforce retention across all sessions for repo_root."""
-    return prune_snapshots(repo_root, data_dir, session_id=None, days=days, keep=keep)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -481,7 +434,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "prune":
-            result = prune_all(repo_root, data_dir, days=args.days, keep=args.keep)
+            result = prune_snapshots(
+                repo_root, data_dir, session_id=None, days=args.days, keep=args.keep
+            )
             sys.stdout.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
             return 0
     except (KeyError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:

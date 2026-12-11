@@ -256,6 +256,12 @@ def test_timeline_captures_file_deletions_and_ignores_external_symlinks(
     tree1 = _ls_tree_names(paths["git_dir"], snap1["tree_sha"])
     assert "a.txt" in tree1
     assert "b.txt" not in tree1
+    blob = subprocess.run(
+        ["git", "--git-dir", str(paths["git_dir"]), "show", f"{snap1['tree_sha']}:a.txt"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    assert blob.replace(b"\r\n", b"\n") == b"alpha v2\n"
 
     # Always verify external symlink / traversal rejection in filter_snapshot_paths even if OS blocks os.symlink.
     if not symlink_created:
@@ -716,7 +722,9 @@ def test_timeline_prune_removes_expired_sessions(
         "".join(json.dumps(e) + "\n" for e in exp_entries), encoding="utf-8"
     )
 
-    result = timeline_cli.prune_all(repo, isolated_data_dir, days=14, keep=50)
+    result = timeline_hook.prune_snapshots(
+        repo, isolated_data_dir, session_id=None, days=14, keep=50
+    )
     assert result["expired_sessions"] == 1
     assert result["kept_sessions"] == 1
     assert not exp_paths["jsonl_file"].exists()
@@ -877,5 +885,167 @@ def test_timeline_cli_main_catches_oserror(
     assert "Error:" in capsys.readouterr().err
 
 
+def test_run_git_timeout_param(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    seen: list[Any] = []
+
+    def _fake_run(cmd: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs)
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(timeline_hook.subprocess, "run", _fake_run)
+    timeline_hook._run_git(tmp_path, ["status"])
+    timeline_hook._run_git(tmp_path, ["status"], timeout=None, extra_env={"X_TEST": "1"})
+    assert seen[0]["timeout"] == 5.0
+    assert seen[1]["timeout"] is None
+    assert seen[1]["env"]["X_TEST"] == "1"
 
 
+def test_hook_event_uses_short_lock_timeout(
+    tmp_path: Path,
+    isolated_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo = tmp_path / "lock_proj"
+    repo.mkdir()
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        timeline_hook, "capture_snapshot", lambda *a, **kw: calls.append(kw)
+    )
+    for event in ("PostToolUse", "Stop"):
+        timeline_hook.handle_hook_event(
+            {
+                "hookEventName": event,
+                "conversationId": "sess-lock-123456",
+                "workspacePaths": [str(repo)],
+                "toolCall": {"name": "edit_file", "args": {"TargetFile": "a.py"}},
+            },
+            data_dir=isolated_data_dir,
+        )
+    assert [c["lock_timeout"] for c in calls] == [1.0, 1.0]
+
+
+
+def test_hook_event_logs_failure_and_stays_fail_open(
+    tmp_path: Path,
+    isolated_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo = tmp_path / "log_proj"
+    repo.mkdir()
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(timeline_hook, "capture_snapshot", _boom)
+    out = timeline_hook.handle_hook_event(
+        {
+            "hookEventName": "Stop",
+            "conversationId": "sess-log-123456",
+            "workspacePaths": [str(repo)],
+        },
+        data_dir=isolated_data_dir,
+    )
+    assert out == {}
+    log = (isolated_data_dir / "timeline.log").read_text(encoding="utf-8")
+    assert "Stop RuntimeError: boom" in log
+
+
+def test_timeline_heads_are_per_session(tmp_path: Path, isolated_data_dir: Path):
+    repo = tmp_path / "heads_proj"
+    repo.mkdir()
+    target = repo / "f.txt"
+
+    def cap(sid: str, text: str, event: str = "PostToolUse") -> dict[str, Any]:
+        target.write_text(text, encoding="utf-8")
+        snap = timeline_hook.capture_snapshot(
+            repo, isolated_data_dir, session_id=sid, event=event
+        )
+        assert snap is not None
+        return snap
+
+    a0 = cap("sess-head-A", "a0\n", "PreToolUse")
+    b0 = cap("sess-head-B", "b0\n", "PreToolUse")
+    cap("sess-head-A", "a1\n")
+    b1 = cap("sess-head-B", "b1\n")
+    assert b0["seq"] == 0 and a0["seq"] == 0
+    assert b1["parent_id"] == b0["id"]
+
+
+def test_timeline_snapshot_refs_bounded_and_unchained(
+    tmp_path: Path, isolated_data_dir: Path
+):
+    repo = tmp_path / "refs_proj"
+    repo.mkdir()
+    target = repo / "f.txt"
+    sid = "sess-refs-01"
+    snaps = []
+    for i in range(5):
+        target.write_text(f"v{i}\n", encoding="utf-8")
+        snap = timeline_hook.capture_snapshot(
+            repo,
+            isolated_data_dir,
+            session_id=sid,
+            event="PreToolUse" if i == 0 else "PostToolUse",
+        )
+        assert snap is not None
+        snaps.append(snap)
+        timeline_hook.prune_snapshots(
+            repo, isolated_data_dir, session_id=sid, keep=3
+        )
+
+    paths = timeline_hook.get_timeline_paths(isolated_data_dir, repo, sid)
+    git = ["git", "--git-dir", str(paths["git_dir"])]
+    refs = subprocess.run(
+        [*git, "for-each-ref", "--format=%(refname)", "refs/better-agy/snaps/"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    kept_ids = [e["id"] for e in _read_jsonl(paths["jsonl_file"])]
+    assert kept_ids == [snaps[0]["id"], snaps[3]["id"], snaps[4]["id"]]
+    assert sorted(refs) == sorted(f"refs/better-agy/snaps/{i}" for i in kept_ids)
+
+    parents = subprocess.run(
+        [*git, "rev-list", "--parents", "-n1", snaps[4]["commit_sha"]],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    assert parents == [snaps[4]["commit_sha"]]
+
+    res = timeline_cli.restore_snapshot(repo, isolated_data_dir, kept_ids[1], apply=True)
+    assert res["applied"] is True
+    assert target.read_text(encoding="utf-8") == "v3\n"
+
+
+def test_prune_skips_gc_when_ref_sync_fails(
+    tmp_path: Path,
+    isolated_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo = tmp_path / "gc_proj"
+    repo.mkdir()
+    sid = "sess-gc-0001"
+    (repo / "f.txt").write_text("v0\n", encoding="utf-8")
+    assert timeline_hook.capture_snapshot(
+        repo, isolated_data_dir, session_id=sid, event="PreToolUse"
+    )
+    paths = timeline_hook.get_timeline_paths(isolated_data_dir, repo, sid)
+    entries = _read_jsonl(paths["jsonl_file"])
+    for seq in (1, 2):
+        entries.append({**entries[0], "id": f"{sid[:8]}-{seq:04d}", "seq": seq})
+    entries[2]["commit_sha"] = "0123456789abcdef0123456789abcdef01234567"
+    timeline_hook._write_jsonl_entries(paths["jsonl_file"], entries)
+
+    calls: list[list[str]] = []
+    real = timeline_hook._run_git
+
+    def spy(git_dir: Path, args: list[str], **kw: Any) -> Any:
+        calls.append(args)
+        return real(git_dir, args, **kw)
+
+    monkeypatch.setattr(timeline_hook, "_run_git", spy)
+    res = timeline_hook.prune_snapshots(repo, isolated_data_dir, session_id=sid, keep=2)
+    assert res["pruned_entries"] == 1
+    assert any(a[:1] == ["update-ref"] for a in calls)
+    assert not any(a[:1] == ["gc"] for a in calls)
