@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import ctypes
 import os
 import shlex
 import shutil
@@ -34,10 +35,30 @@ def resolve_base_python() -> str:
     return str(base)
 
 
+def _to_win_short_path(path_str: str) -> str:
+    if not any(ch.isspace() for ch in path_str):
+        return path_str
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        raise ValueError(f"Cannot convert Windows path with spaces on this platform: {path_str}")
+    get_short = windll.kernel32.GetShortPathNameW
+    needed = get_short(path_str, None, 0)
+    if not needed:
+        raise ValueError(f"Path contains spaces and has no 8.3 short path: {path_str}")
+    buf = ctypes.create_unicode_buffer(needed)
+    written = get_short(path_str, buf, needed)
+    short = buf.value if written else ""
+    if not short or any(ch.isspace() for ch in short):
+        raise ValueError(f"Path contains spaces and could not be shortened: {path_str}")
+    return short
+
+
 def build_statusline_command(python_exe: str, script_path: Path) -> str:
     """Build an OS-safe command string for Antigravity CLI statusLine."""
     if os.name == "nt":
-        return f'""{python_exe}" "{str(script_path)}""'
+        py = _to_win_short_path(python_exe)
+        script = _to_win_short_path(str(script_path))
+        return f"{py} {script}"
     return f"{shlex.quote(python_exe)} {shlex.quote(script_path.as_posix())}"
 
 

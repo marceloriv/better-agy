@@ -35,7 +35,7 @@ _RESET = "\x1b[0m"
 
 _USAGE_CACHE_TTL = 300.0
 _USAGE_LOCK_TTL = 30.0
-_BAR_WIDTH = 10
+_BAR_WIDTH = 8
 
 
 def _to_int(value: Any) -> int:

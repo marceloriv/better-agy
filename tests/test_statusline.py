@@ -331,9 +331,7 @@ def test_statusline_width_tiers_and_ascii_mode(
     }
 
     wide = statusline.render_statusline(payload, terminal_width=100)
-    assert wide.startswith("Claude Sonnet 4 develop | CTX [")
-    assert "40% (80k/200k) | 5h 80% · 7d 60%" in wide
-    assert "█" in wide and "░" in wide
+    assert wide == "Claude Sonnet 4 develop | CTX [███░░░░░] 40% (80k/200k) | 5h 80% · 7d 60%"
 
     medium = statusline.render_statusline(payload, terminal_width=80)
     assert medium == "Claude Sonnet 4 | CTX 40% | 5h 80% · 7d 60%"
@@ -343,9 +341,17 @@ def test_statusline_width_tiers_and_ascii_mode(
 
     monkeypatch.setenv("BETTER_AGY_ASCII", "1")
     wide_ascii = statusline.render_statusline(payload, terminal_width=100)
-    assert "#" in wide_ascii and "-" in wide_ascii
-    assert "█" not in wide_ascii and "░" not in wide_ascii and "·" not in wide_ascii
-    assert "5h 80% * 7d 60%" in wide_ascii
+    assert wide_ascii == "Claude Sonnet 4 develop | CTX [###-----] 40% (80k/200k) | 5h 80% * 7d 60%"
+
+    # Exact 8-char context bars at 0% and 100% in both Unicode and ASCII modes
+    zero_payload = {**payload, "context_window": {"context_window_size": 200000, "used_percentage": 0.0}}
+    full_payload = {**payload, "context_window": {"context_window_size": 200000, "used_percentage": 100.0}}
+    assert "CTX [--------] 0%" in statusline.render_statusline(zero_payload, terminal_width=100)
+    assert "CTX [########] 100%!" in statusline.render_statusline(full_payload, terminal_width=100)
+
+    monkeypatch.delenv("BETTER_AGY_ASCII", raising=False)
+    assert "CTX [░░░░░░░░] 0%" in statusline.render_statusline(zero_payload, terminal_width=100)
+    assert "CTX [████████] 100%!" in statusline.render_statusline(full_payload, terminal_width=100)
 
 
 def test_statusline_narrow_truncation_preserves_reset_and_marker(
@@ -497,12 +503,14 @@ def test_install_statusline_sets_stack_with_default_and_backs_up_settings(
     base_py = install_statusline.resolve_base_python()
     assert isinstance(base_py, str) and len(base_py) > 0
 
-    # OS-safe quoting check for both Windows and POSIX
+    # OS-safe quoting check for both Windows (unquoted / 8.3 short paths) and POSIX (shlex.quote)
     script_path = common.get_plugin_root() / "scripts" / "statusline.py"
     with monkeypatch.context() as mp:
         mp.setattr(os, "name", "nt")
-        nt_cmd = install_statusline.build_statusline_command(r"C:\Python 312\python.exe", script_path)
-        assert nt_cmd == f'""C:\\Python 312\\python.exe" "{str(script_path)}""'
+        clean_script = Path(r"C:\better-agy\scripts\statusline.py")
+        nt_cmd = install_statusline.build_statusline_command(r"C:\Python312\python.exe", clean_script)
+        assert nt_cmd == r"C:\Python312\python.exe C:\better-agy\scripts\statusline.py"
+        assert '"' not in nt_cmd
 
         mp.setattr(os, "name", "posix")
         posix_cmd = install_statusline.build_statusline_command("/usr/bin/python 3", script_path)
@@ -787,5 +795,59 @@ def test_statusline_null_usage_buckets_nan_tokens_and_guards(
         mp.setattr(Path, "resolve", _return_forbidden)
         with pytest.raises(ValueError):
             install_statusline._validate_python_candidate(sys.executable)
+
+
+def test_build_statusline_command_windows_8_3_short_path_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import ctypes
+    import types
+
+    import install_statusline
+
+    monkeypatch.setattr(os, "name", "nt")
+
+    mapping = {
+        r"C:\Python 312\python.exe": r"C:\PYTHON~1\python.exe",
+        r"C:\My Plugins\better-agy\scripts\statusline.py": r"C:\MYPLUG~1\better-agy\scripts\statusline.py",
+        r"C:\No Short\python.exe": r"C:\No Short\python.exe",
+    }
+
+    def fake_get_short_path_name_w(long_path: str, buf, buf_len: int) -> int:
+        short = mapping.get(long_path)
+        if short is None:
+            return 0
+        if buf is None or buf_len == 0:
+            return len(short) + 1
+        buf.value = short
+        return len(short)
+
+    fake_windll = types.SimpleNamespace(
+        kernel32=types.SimpleNamespace(GetShortPathNameW=fake_get_short_path_name_w)
+    )
+    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+
+    # Paths with spaces are converted to 8.3 short paths without quotes
+    cmd = install_statusline.build_statusline_command(
+        r"C:\Python 312\python.exe",
+        Path(r"C:\My Plugins\better-agy\scripts\statusline.py"),
+    )
+    assert cmd == r"C:\PYTHON~1\python.exe C:\MYPLUG~1\better-agy\scripts\statusline.py"
+    assert '"' not in cmd
+
+    # If GetShortPathNameW returns a path that still contains spaces, raise ValueError
+    with pytest.raises(ValueError):
+        install_statusline.build_statusline_command(
+            r"C:\No Short\python.exe",
+            Path(r"C:\better-agy\scripts\statusline.py"),
+        )
+
+    # If GetShortPathNameW fails (returns 0), raise ValueError
+    with pytest.raises(ValueError):
+        install_statusline.build_statusline_command(
+            r"C:\Missing Dir\python.exe",
+            Path(r"C:\better-agy\scripts\statusline.py"),
+        )
+
 
 
