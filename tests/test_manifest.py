@@ -2,6 +2,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -189,7 +190,7 @@ def _invoke_pyrun(pyrun: Path, script: Path, counter: Path, env: dict[str, str])
     if os.name == "nt":
         cmd = ["cmd", "/c", str(pyrun), str(script), str(counter)]
     else:
-        cmd = ["sh", str(pyrun), str(script), str(counter)]
+        cmd = [shutil.which("sh") or "/bin/sh", str(pyrun), str(script), str(counter)]
     return subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
 
 
