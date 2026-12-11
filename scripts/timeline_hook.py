@@ -7,10 +7,12 @@ import shlex
 import stat
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
@@ -18,6 +20,7 @@ if str(_HERE) not in sys.path:
 
 from common import (  # noqa: E402
     acquire_lock,
+    append_bounded_log,
     atomic_write_text,
     configure_utf8_stdio,
     get_data_dir,
@@ -29,6 +32,7 @@ from common import (  # noqa: E402
 DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
 DEFAULT_RETENTION_DAYS = 14
 DEFAULT_RETENTION_KEEP = 50
+_SNAP_REF_PREFIX = "refs/better-agy/snaps/"
 _EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 _SHELL_METACHARS = ("&", ">", "<", "|", ";", "`", "$(", "(", ")", "\n", "\r")
@@ -303,7 +307,7 @@ def get_timeline_paths(data_dir: Path, repo_root: Path, session_id: str) -> dict
         "index_file": base_dir / "index",
         "sessions_dir": sessions_dir,
         "jsonl_file": sessions_dir / f"{safe_sid}.jsonl",
-        "head_file": base_dir / "HEAD",
+        "head_file": base_dir / "heads" / safe_sid,
         "lock_file": base_dir / "timeline.lock",
     }
 
@@ -330,20 +334,66 @@ def _run_git(
     input_bytes: bytes | None = None,
     cwd: Path | None = None,
     check: bool = True,
+    timeout: float | None = 5.0,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     cmd = ["git", "--git-dir", str(git_dir)]
     if work_tree is not None:
         cmd.extend(["--work-tree", str(work_tree)])
     cmd.extend(args)
+    env = _git_env(index_file)
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         cmd,
         input=input_bytes,
         cwd=str(cwd) if cwd is not None else None,
-        env=_git_env(index_file),
+        env=env,
         capture_output=True,
         check=check,
-        timeout=5.0,
+        timeout=timeout,
     )
+
+
+def _list_snapshot_paths(
+    git_dir: Path,
+    repo_root: Path,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> list[str]:
+    """List untracked-style working-tree files passing snapshot safety filters, without touching repo.git."""
+    with tempfile.TemporaryDirectory(prefix="better-agy-ls-") as tmpdir:
+        ls_proc = _run_git(
+            git_dir,
+            ["ls-files", "--others", "--exclude-standard", "-z"],
+            work_tree=repo_root,
+            index_file=Path(tmpdir) / "empty-index",
+            cwd=repo_root,
+        )
+    raw_paths = [
+        chunk.decode("utf-8", errors="surrogateescape")
+        for chunk in ls_proc.stdout.split(b"\x00")
+        if chunk
+    ]
+    return filter_snapshot_paths(raw_paths, repo_root, max_file_bytes=max_file_bytes)
+
+
+@contextmanager
+def _timeline_lock(
+    lock_file: Path, locked: bool, timeout_seconds: float
+) -> Iterator[bool]:
+    if locked:
+        yield True
+        return
+    acquired = acquire_lock(lock_file, stale_seconds=10.0, timeout_seconds=timeout_seconds)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            release_lock(lock_file)
+
+
+def _nul_join(paths: list[str]) -> bytes:
+    return b"\x00".join(p.encode("utf-8", errors="surrogateescape") for p in paths) + b"\x00"
 
 
 def _ensure_bare_repo(git_dir: Path) -> None:
@@ -430,6 +480,7 @@ def _prune_snapshots_unlocked(
     )
 
     now_ts = time.time()
+    refs_ok = True
     pruned_entries = 0
     expired_sessions = 0
     kept_sessions = 0
@@ -439,10 +490,30 @@ def _prune_snapshots_unlocked(
             continue
         entries = _read_jsonl_entries(jsonl_path)
         kept, expired = compute_retention_plan(entries, now_ts, days=days, keep=keep)
+        repo_exists = (git_dir / "HEAD").is_file()
+        kept_ids = {e.get("id") for e in kept}
+        ref_ops = [
+            f"update {_SNAP_REF_PREFIX}{e['id']} {e['commit_sha']}\n"
+            for e in kept
+            if e.get("id") and e.get("commit_sha")
+        ] + [
+            f"delete {_SNAP_REF_PREFIX}{e['id']}\n"
+            for e in entries
+            if e.get("id") and e.get("id") not in kept_ids
+        ]
+        if repo_exists and ref_ops:
+            ref_proc = _run_git(
+                git_dir,
+                ["update-ref", "--stdin"],
+                input_bytes="".join(ref_ops).encode("utf-8"),
+                check=False,
+            )
+            if ref_proc.returncode != 0:
+                refs_ok = False
 
         if expired:
             ref_name = f"refs/better-agy/sessions/{jsonl_path.stem}"
-            if (git_dir / "HEAD").is_file():
+            if repo_exists:
                 _run_git(git_dir, ["update-ref", "-d", ref_name], check=False)
             try:
                 jsonl_path.unlink(missing_ok=True)
@@ -455,6 +526,10 @@ def _prune_snapshots_unlocked(
             if len(kept) != len(entries):
                 _write_jsonl_entries(jsonl_path, kept)
                 pruned_entries += len(entries) - len(kept)
+
+    # Skip gc when ref sync failed: legacy snapshots may be pinned only by snap refs.
+    if pruned_entries > 0 and refs_ok and (git_dir / "HEAD").is_file():
+        _run_git(git_dir, ["gc", "--auto", "--quiet"], check=False, timeout=None)
 
     return {
         "pruned_entries": pruned_entries,
@@ -473,19 +548,12 @@ def prune_snapshots(
 ) -> dict[str, Any]:
     """Apply 50/14d retention across one or all sessions, exempting backup refs."""
     paths = get_timeline_paths(data_dir, repo_root, session_id or "default")
-    if locked:
+    with _timeline_lock(paths["lock_file"], locked, 5.0) as ok:
+        if not ok:
+            return {"pruned_entries": 0, "expired_sessions": 0, "kept_sessions": 0}
         return _prune_snapshots_unlocked(
             repo_root, data_dir, session_id=session_id, days=days, keep=keep
         )
-
-    if not acquire_lock(paths["lock_file"], stale_seconds=10.0, timeout_seconds=5.0):
-        return {"pruned_entries": 0, "expired_sessions": 0, "kept_sessions": 0}
-    try:
-        return _prune_snapshots_unlocked(
-            repo_root, data_dir, session_id=session_id, days=days, keep=keep
-        )
-    finally:
-        release_lock(paths["lock_file"])
 
 
 def _capture_snapshot_unlocked(
@@ -515,30 +583,38 @@ def _capture_snapshot_unlocked(
     if event == "PreToolUse" and not force and existing:
         return None
 
-    # Reset the isolated index before listing untracked files so deletions and empty trees are captured.
-    _run_git(git_dir, ["read-tree", "--empty"], index_file=index_file)
-    ls_proc = _run_git(
+    # Persistent index: git reuses cached stat info, so unchanged files are not rehashed.
+    filtered = _list_snapshot_paths(git_dir, repo_root, max_file_bytes=max_file_bytes)
+    cached_proc = _run_git(
         git_dir,
-        ["ls-files", "--others", "--exclude-standard", "-z"],
+        ["ls-files", "--cached", "-z"],
         work_tree=repo_root,
         index_file=index_file,
         cwd=repo_root,
     )
-    raw_paths = [
+    index_paths = {
         chunk.decode("utf-8", errors="surrogateescape")
-        for chunk in ls_proc.stdout.split(b"\x00")
+        for chunk in cached_proc.stdout.split(b"\x00")
         if chunk
-    ]
-    filtered = filter_snapshot_paths(raw_paths, repo_root, max_file_bytes=max_file_bytes)
+    }
+    stale = sorted(index_paths - set(filtered))
+    if stale:
+        _run_git(
+            git_dir,
+            ["update-index", "--force-remove", "-z", "--stdin"],
+            work_tree=repo_root,
+            index_file=index_file,
+            input_bytes=_nul_join(stale),
+            cwd=repo_root,
+        )
 
     if filtered:
-        nul_paths = b"\x00".join(p.encode("utf-8") for p in filtered) + b"\x00"
         _run_git(
             git_dir,
             ["update-index", "--add", "--replace", "-z", "--stdin"],
             work_tree=repo_root,
             index_file=index_file,
-            input_bytes=nul_paths,
+            input_bytes=_nul_join(filtered),
             cwd=repo_root,
         )
 
@@ -571,14 +647,16 @@ def _capture_snapshot_unlocked(
         if parent_entry.get("tree_sha") == tree_sha:
             return None
 
-    commit_args = ["commit-tree", tree_sha]
-    if parent_entry is not None and parent_entry.get("commit_sha"):
-        commit_args.extend(["-p", str(parent_entry["commit_sha"])])
-    commit_args.extend(["-m", f"{event}: {snap_id}"])
-    commit_sha = _run_git(git_dir, commit_args).stdout.decode("utf-8", errors="replace").strip()
+    # No -p: parent_id is logical history only, so pruned commits stay unreachable and gc-able.
+    commit_sha = (
+        _run_git(git_dir, ["commit-tree", tree_sha, "-m", f"{event}: {snap_id}"])
+        .stdout.decode("utf-8", errors="replace")
+        .strip()
+    )
 
     session_ref = f"refs/better-agy/sessions/{_safe_session_id(session_id)}"
     _run_git(git_dir, ["update-ref", session_ref, commit_sha])
+    _run_git(git_dir, ["update-ref", f"{_SNAP_REF_PREFIX}{snap_id}", commit_sha])
     if pin_backup_ref:
         _run_git(git_dir, ["update-ref", f"refs/better-agy/backups/{snap_id}", commit_sha])
 
@@ -638,10 +716,13 @@ def capture_snapshot(
     pin_backup_ref: bool = False,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     locked: bool = False,
+    lock_timeout: float = 5.0,
 ) -> dict[str, Any] | None:
     """Capture an isolated git snapshot in PLUGIN_DATA without touching project .git."""
     paths = get_timeline_paths(data_dir, repo_root, session_id)
-    if locked:
+    with _timeline_lock(paths["lock_file"], locked, lock_timeout) as ok:
+        if not ok:
+            return None
         return _capture_snapshot_unlocked(
             repo_root,
             data_dir,
@@ -654,24 +735,6 @@ def capture_snapshot(
             pin_backup_ref=pin_backup_ref,
             max_file_bytes=max_file_bytes,
         )
-
-    if not acquire_lock(paths["lock_file"], stale_seconds=10.0, timeout_seconds=5.0):
-        return None
-    try:
-        return _capture_snapshot_unlocked(
-            repo_root,
-            data_dir,
-            session_id,
-            event,
-            tool_name=tool_name,
-            summary=summary,
-            parent_id=parent_id,
-            force=force,
-            pin_backup_ref=pin_backup_ref,
-            max_file_bytes=max_file_bytes,
-        )
-    finally:
-        release_lock(paths["lock_file"])
 
 
 def _commands_are_readonly(commands: Any) -> bool:
@@ -780,6 +843,7 @@ def handle_hook_event(
                 event=hook_event,
                 tool_name=tool_name,
                 summary=summary,
+                lock_timeout=1.0,
             )
             return default_response
 
@@ -790,9 +854,17 @@ def handle_hook_event(
             event="Stop",
             tool_name="",
             summary="Stop",
+            lock_timeout=1.0,
         )
         return default_response
-    except Exception:
+    except Exception as exc:
+        try:
+            log_path = (data_dir if data_dir is not None else get_data_dir()) / "timeline.log"
+            stamp = datetime.now(timezone.utc).isoformat()
+            msg = f"{type(exc).__name__}: {exc}"[:300]
+            append_bounded_log(log_path, f"{stamp} {hook_event} {msg}")
+        except Exception:
+            pass
         return default_response
 
 

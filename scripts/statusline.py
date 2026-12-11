@@ -25,6 +25,7 @@ from common import (  # noqa: E402
     read_stdin_json,
     release_lock,
 )
+from narrator_toggle import get_narrator_enabled  # noqa: E402
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _MODEL_SUFFIX_RE = re.compile(r"\s+\((?:High|Medium|Low|XHigh|Max)\)$", re.IGNORECASE)
@@ -274,16 +275,6 @@ def _resolve_quota_details(
         is_stale,
         _extract_reset_seconds(buckets.get(key_5h), now),
     )
-
-
-def select_quota_buckets(
-    payload: dict[str, Any],
-    cached_usage: dict[str, Any] | None,
-    now: float,
-) -> tuple[int | None, int | None, bool]:
-    """Select 5h/weekly remaining percentages and staleness for active model."""
-    q5, q7, is_stale, _ = _resolve_quota_details(payload, cached_usage, now)
-    return (q5, q7, is_stale)
 
 
 def _resolve_terminal_width(
@@ -575,8 +566,7 @@ def main(argv: list[str] | None = None) -> int:
 
         cached = read_json_safe(data_dir / "usage_cache.json")
         cached_usage = cached if isinstance(cached, dict) else None
-        narrator_state = read_json_safe(data_dir / "narrator_state.json")
-        narrator_enabled = isinstance(narrator_state, dict) and narrator_state.get("enabled") is True
+        narrator_enabled = get_narrator_enabled(data_dir)
         now = time.time()
         _maybe_trigger_refresh(payload, cached_usage, data_dir, now)
 

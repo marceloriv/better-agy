@@ -204,20 +204,13 @@ def _validate_python_candidate(python_cmd: str) -> Path:
 
 
 def set_python_override(python_cmd: str, data_dir: Path | None = None) -> Path:
-    """Validate and persist a Python >= 3.10 override to python_path and config.json."""
+    """Validate and persist a Python >= 3.10 override to python_path."""
     resolved = _validate_python_candidate(python_cmd)
     resolved_str = str(resolved)
     target_dir = data_dir if data_dir is not None else get_data_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
 
     atomic_write_text(target_dir / "python_path", f"{resolved_str}\n")
-
-    config_path = target_dir / "config.json"
-    existing_cfg = read_json_safe(config_path, {})
-    cfg = dict(existing_cfg) if isinstance(existing_cfg, dict) else {}
-    cfg["schema_version"] = 1
-    cfg["python_path"] = resolved_str
-    atomic_write_json(config_path, cfg)
     return resolved
 
 

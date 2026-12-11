@@ -182,10 +182,10 @@ def test_statusline_quota_gemini_vs_3p_and_stale_cache():
             "3p-weekly": {"remaining_fraction": 0.1},
         },
     }
-    assert statusline.select_quota_buckets(gemini_payload, None, now=1000.0) == (82, 44, False)
+    assert statusline._resolve_quota_details(gemini_payload, None, now=1000.0)[:3] == (82, 44, False)
 
     null_model_payload = {"model": None, "quota": gemini_payload["quota"]}
-    assert statusline.select_quota_buckets(null_model_payload, None, now=1000.0) == (82, 44, False)
+    assert statusline._resolve_quota_details(null_model_payload, None, now=1000.0)[:3] == (82, 44, False)
 
     claude_payload = {
         "model": {"display_name": "Claude Opus 4 (Max)"},
@@ -196,7 +196,7 @@ def test_statusline_quota_gemini_vs_3p_and_stale_cache():
             "3p-weekly": {"remaining_fraction": 0.31},
         },
     }
-    assert statusline.select_quota_buckets(claude_payload, None, now=1000.0) == (18, 31, False)
+    assert statusline._resolve_quota_details(claude_payload, None, now=1000.0)[:3] == (18, 31, False)
 
     rendered_gemini = _strip_ansi(
         statusline.render_statusline(gemini_payload, now=1000.0, terminal_width=80)
@@ -233,8 +233,8 @@ def test_statusline_quota_gemini_vs_3p_and_stale_cache():
             "3p-weekly": {"remaining_fraction": 0.31},
         },
     }
-    assert statusline.select_quota_buckets(no_quota_payload, cached, now=350.0) == (18, 31, False)
-    assert statusline.select_quota_buckets(no_quota_payload, cached, now=401.0) == (18, 31, True)
+    assert statusline._resolve_quota_details(no_quota_payload, cached, now=350.0)[:3] == (18, 31, False)
+    assert statusline._resolve_quota_details(no_quota_payload, cached, now=401.0)[:3] == (18, 31, True)
 
     rendered_stale = _strip_ansi(
         statusline.render_statusline(
@@ -710,7 +710,6 @@ def test_set_python_override_writes_plugin_data_without_touching_hooks_json(
 
     data_dir = tmp_path / "plugin_data"
     data_dir.mkdir()
-    (data_dir / "config.json").write_text(json.dumps({"narrator_enabled": True}), encoding="utf-8")
 
     result_path = install_statusline.set_python_override(sys.executable, data_dir)
     assert hooks_path.read_bytes() == hooks_before
@@ -722,10 +721,7 @@ def test_set_python_override_writes_plugin_data_without_touching_hooks_json(
     assert len(raw_lines) == 1
     assert raw_lines[0] == str(Path(sys.executable).resolve())
 
-    cfg = json.loads((data_dir / "config.json").read_text(encoding="utf-8"))
-    assert cfg["schema_version"] == 1
-    assert cfg["python_path"] == raw_lines[0]
-    assert cfg["narrator_enabled"] is True
+    assert not (data_dir / "config.json").exists()
 
     # Bare command name resolves via shutil.which
     with monkeypatch.context() as mp:

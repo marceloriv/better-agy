@@ -12,7 +12,6 @@ from typing import Any
 
 _MIGRATABLE_FILES = (
     "python_path",
-    "config.json",
     "narrator_state.json",
     "settings_backup.json",
 )

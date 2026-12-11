@@ -357,7 +357,7 @@ def process_stop_event(
         transcript_path,
         last_offset=offsets.get(transcript_key, 0),
     )
-    offsets[transcript_key] = new_offset
+    offsets = {transcript_key: new_offset}  # keep only the current transcript
 
     spoken_text = sanitize_for_speech(raw_text)
     if not spoken_text:
