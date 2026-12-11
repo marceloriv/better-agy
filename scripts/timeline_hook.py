@@ -32,6 +32,10 @@ from common import (  # noqa: E402
 DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
 DEFAULT_RETENTION_DAYS = 14
 DEFAULT_RETENTION_KEEP = 50
+# Hook captures above these caps cannot hash every blob inside the 5 s git timeout when cold.
+MAX_SNAPSHOT_FILES = 5000
+MAX_SNAPSHOT_BYTES = 50 * 1024 * 1024
+_TOO_LARGE_RECHECK_SECONDS = 600.0
 _SNAP_REF_PREFIX = "refs/better-agy/snaps/"
 _EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
@@ -52,6 +56,10 @@ _GIT_ENV_STRIP = (
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
 )
+
+
+class WorkspaceTooLarge(Exception):
+    """Raised when a workspace exceeds the hook snapshot caps."""
 
 
 def is_readonly_command(command: str) -> bool:
@@ -133,8 +141,9 @@ def filter_snapshot_paths(
     paths: list[str],
     repo_root: Path,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_total_bytes: int | None = None,
 ) -> list[str]:
-    """Filter candidate relative paths to regular, non-secret, in-repo files <= max_file_bytes."""
+    """Filter candidate paths to regular, non-secret, in-repo files <= max_file_bytes; raise WorkspaceTooLarge past max_total_bytes."""
     try:
         repo_root_resolved = repo_root.resolve()
     except OSError:
@@ -142,6 +151,8 @@ def filter_snapshot_paths(
 
     kept: list[str] = []
     seen: set[str] = set()
+    safe_dirs: dict[Path, bool] = {}
+    total_bytes = 0
 
     for raw in paths:
         if not isinstance(raw, str) or not raw:
@@ -159,7 +170,13 @@ def filter_snapshot_paths(
             continue
 
         try:
-            if _has_symlink_component(repo_root, rel):
+            parent = rel.parent
+            if parent not in safe_dirs:
+                # Links hide only in directories (lstat rejects a linked file), so check each once.
+                safe_dirs[parent] = not _has_symlink_component(repo_root, parent) and (
+                    (repo_root / parent).resolve().is_relative_to(repo_root_resolved)
+                )
+            if not safe_dirs[parent]:
                 continue
             candidate = repo_root / rel
             st = os.lstat(candidate)
@@ -167,14 +184,14 @@ def filter_snapshot_paths(
                 continue
             if st.st_size > max_file_bytes:
                 continue
-            resolved = candidate.resolve()
-            if not resolved.is_relative_to(repo_root_resolved):
-                continue
         except OSError:
             continue
 
         seen.add(posix_rel)
         kept.append(posix_rel)
+        total_bytes += st.st_size
+        if max_total_bytes is not None and total_bytes > max_total_bytes:
+            raise WorkspaceTooLarge(f"more than {max_total_bytes // (1024 * 1024)} MB")
 
     return kept
 
@@ -309,6 +326,7 @@ def get_timeline_paths(data_dir: Path, repo_root: Path, session_id: str) -> dict
         "jsonl_file": sessions_dir / f"{safe_sid}.jsonl",
         "head_file": base_dir / "heads" / safe_sid,
         "lock_file": base_dir / "timeline.lock",
+        "too_large_file": base_dir / "too_large",
     }
 
 
@@ -337,7 +355,8 @@ def _run_git(
     timeout: float | None = 5.0,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
-    cmd = ["git", "--git-dir", str(git_dir)]
+    # core.longpaths: Git for Windows fails on paths over 260 chars without it; other gits ignore it.
+    cmd = ["git", "-c", "core.longpaths=true", "--git-dir", str(git_dir)]
     if work_tree is not None:
         cmd.extend(["--work-tree", str(work_tree)])
     cmd.extend(args)
@@ -359,6 +378,7 @@ def _list_snapshot_paths(
     git_dir: Path,
     repo_root: Path,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    capped: bool = False,
 ) -> list[str]:
     """List untracked-style working-tree files passing snapshot safety filters, without touching repo.git."""
     with tempfile.TemporaryDirectory(prefix="better-agy-ls-") as tmpdir:
@@ -374,7 +394,44 @@ def _list_snapshot_paths(
         for chunk in ls_proc.stdout.split(b"\x00")
         if chunk
     ]
-    return filter_snapshot_paths(raw_paths, repo_root, max_file_bytes=max_file_bytes)
+    if capped and len(raw_paths) > MAX_SNAPSHOT_FILES:
+        raise WorkspaceTooLarge(f"{len(raw_paths)} files > {MAX_SNAPSHOT_FILES}")
+    return filter_snapshot_paths(
+        raw_paths,
+        repo_root,
+        max_file_bytes=max_file_bytes,
+        max_total_bytes=MAX_SNAPSHOT_BYTES if capped else None,
+    )
+
+
+def _list_capped_snapshot_paths(
+    paths: dict[str, Path],
+    repo_root: Path,
+    data_dir: Path,
+    event: str,
+    max_file_bytes: int,
+) -> list[str] | None:
+    """List snapshot paths for a hook capture, or None while the workspace exceeds the caps (logged once)."""
+    marker = paths["too_large_file"]
+    try:
+        if time.time() - marker.stat().st_mtime < _TOO_LARGE_RECHECK_SECONDS:
+            return None
+    except OSError:
+        pass
+    try:
+        filtered = _list_snapshot_paths(
+            paths["git_dir"], repo_root, max_file_bytes=max_file_bytes, capped=True
+        )
+    except WorkspaceTooLarge as exc:
+        if not marker.exists():
+            stamp = datetime.now(timezone.utc).isoformat()
+            append_bounded_log(
+                data_dir / "timeline.log", f"{stamp} {event} skipped {repo_root}: {exc}"
+            )
+        atomic_write_text(marker, f"{exc}\n")
+        return None
+    marker.unlink(missing_ok=True)
+    return filtered
 
 
 @contextmanager
@@ -583,8 +640,17 @@ def _capture_snapshot_unlocked(
     if event == "PreToolUse" and not force and existing:
         return None
 
+    # Hook captures must fit the hook timeout; forced ones (pre-restore backup) must never be skipped.
+    if force:
+        filtered = _list_snapshot_paths(git_dir, repo_root, max_file_bytes=max_file_bytes)
+    else:
+        filtered = _list_capped_snapshot_paths(paths, repo_root, data_dir, event, max_file_bytes)
+        if filtered is None:
+            return None
+
+    # A git killed by our timeout leaves index.lock behind; we hold the timeline lock, so it is stale.
+    Path(f"{index_file}.lock").unlink(missing_ok=True)
     # Persistent index: git reuses cached stat info, so unchanged files are not rehashed.
-    filtered = _list_snapshot_paths(git_dir, repo_root, max_file_bytes=max_file_bytes)
     cached_proc = _run_git(
         git_dir,
         ["ls-files", "--cached", "-z"],
@@ -611,7 +677,7 @@ def _capture_snapshot_unlocked(
     if filtered:
         _run_git(
             git_dir,
-            ["update-index", "--add", "--replace", "-z", "--stdin"],
+            ["update-index", "--add", "--remove", "--replace", "-z", "--stdin"],
             work_tree=repo_root,
             index_file=index_file,
             input_bytes=_nul_join(filtered),
